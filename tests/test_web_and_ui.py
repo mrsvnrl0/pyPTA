@@ -117,7 +117,7 @@ class WebAndUiTests(unittest.TestCase):
         parsed = DashboardHTML(html)
         self.assertFalse(parsed.errors, parsed.errors)
         self.assertEqual(html.count('class="manual-position"'), 3)
-        for text in ("Perky SMC strategy · completed bars", "Structure / NN alerts",
+        for text in ("Perky SMC structure · position monitoring", "Structure / NN alerts",
                      "SMC structural low", "SMC structural high"):
             self.assertIn(text, parsed.text)
 

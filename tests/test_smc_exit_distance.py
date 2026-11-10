@@ -16,6 +16,13 @@ from tests.currency_fixtures import fx
 
 
 class ExitDistanceTests(unittest.TestCase):
+    # Retired 2026-11-10: Perky SMC V5 plans check their own TP3 against the minimum
+    # distance; there is no longer a liquidity/GEX search for a farther exit.
+    # - search_skips_close_aligned_exit_but_keeps_nearest_tp1 -> test_tp3_meeting_minimum_is_the_final_exit
+    # - nearest_tp1_can_be_final_exit_when_it_itself_meets_minimum -> TP3 is always the final exit
+    # - gex_outage_or_negative_regime_cannot_approve_farther_tp2 -> test_gex_state_cannot_rescue_close_tp3
+    # - unconfirmed_taken_and_previously_touched_farther_liquidity_rejected -> no farther-exit search; liquidity filtering covered by test_pine_guidance.test_unconfirmed_and_spent_liquidity_is_not_used
+    # - quality_still_blocks_even_with_distant_target -> no order-block score gate; Perky score gate covered by test_pine_guidance.test_unqualified_perky_candidates_report_their_blocker
     def setUp(self):
         self.f = pine_fixture.PineGuidanceTests()
         self.f.setUp()
@@ -24,73 +31,54 @@ class ExitDistanceTests(unittest.TestCase):
         self.f.structure["liquidity"] = [{**point, "price": p} for p in (106.5, 107, 108)]
         self.f.profile["call_wall"]["strike"] = 107.5
 
-    def test_search_skips_close_aligned_exit_but_keeps_nearest_tp1(self):
-        previous = self.f.run_market(rules=replace(self.f.rules, smc_min_exit_distance_pct=0))["suggestion"]
-        self.assertEqual((previous["tp1"], previous["tp2"]), (106.5, 107))
-        current = self.f.run_market()["suggestion"]
-        self.assertEqual((current["tp1"], current["tp2"], current["exit_price"]), (106.5, 108, 108))
-        self.assertEqual(current["minimum_exit_distance_pct"], 3)
-        self.assertGreater(current["exit_distance_pct"], 3)
-        self.assertEqual(current["tp2_matches"][0]["poi"]["price"], 108)
-        self.assertTrue(all(c["status"] == "pass" for c in current["checks"]))
+    def test_tp3_meeting_minimum_is_the_final_exit(self):
+        self.f.use_perky(targets=(106.5, 107, 108))
+        plan = self.f.run_market()["suggestion"]
+        self.assertEqual((plan["tp1"], plan["tp2"], plan["tp3"], plan["exit_price"]), (106.5, 107, 108, 108))
+        self.assertEqual(plan["minimum_exit_distance_pct"], 3)
+        self.assertGreater(plan["exit_distance_pct"], 3)
+        self.assertTrue(all(c["status"] == "pass" for c in plan["checks"]))
+        self.assertIn("perky_exit_distance", [c["key"] for c in plan["checks"]])
 
     def test_no_eligible_distant_target_withholds_setup_without_inventing_level(self):
-        self.f.structure["liquidity"] = self.f.structure["liquidity"][:2]
+        self.f.use_perky(targets=(106.5, 107, 107.1))
         result = self.f.run_market()
         self.assertIsNone(result["suggestion"])
         self.assertIn("exit_distance_below_minimum", self.f.codes(result))
         self.assertEqual(result["liquidity"]["nearest_above"]["price"], 106.5)
 
-    def test_gex_outage_or_negative_regime_cannot_approve_farther_tp2(self):
-        for profile in (None, {**self.f.profile, "regime": "negative"},
+    def test_gex_state_cannot_rescue_close_tp3(self):
+        self.f.use_perky(targets=(106.5, 107, 107.1))
+        for profile in (self.f.profile, None, {**self.f.profile, "regime": "negative"},
                         {**self.f.profile, "asof_ms": self.f.now-300000}):
             with self.subTest(profile=profile):
                 result = self.f.run_market(profile=profile)
                 self.assertIsNone(result["suggestion"])
                 self.assertIn("exit_distance_below_minimum", self.f.codes(result))
 
-    def test_nearest_tp1_can_be_final_exit_when_it_itself_meets_minimum(self):
-        self.f.structure["liquidity"] = [{**self.f.structure["liquidity"][0], "price": 110}]
-        plan = self.f.run_market(profile=None)["suggestion"]
-        self.assertEqual((plan["tp1"], plan["tp2"], plan["exit_price"]), (110, None, 110))
-
-    def test_unconfirmed_taken_and_previously_touched_farther_liquidity_rejected(self):
-        for mutation in ("future", "taken", "touched"):
-            with self.subTest(mutation=mutation):
-                structure = copy.deepcopy(self.f.structure)
-                bars = list(self.f.bars)
-                if mutation == "future":
-                    structure["liquidity"][-1]["known_ms"] = self.f.now+1
-                elif mutation == "taken":
-                    structure["liquidity"][-1]["taken"] = True
-                else:
-                    bars[6] = Candle(bars[6].t, 104, 108, 103, 104, 1, self.f.interval)
-                self.assertIsNone(self.f.run_market(structure=structure, bars=bars)["suggestion"])
-
     def test_exact_minimum_is_inclusive(self):
         target = self.f.quote["ask"]*1.03
-        self.f.structure["liquidity"][-1]["price"] = target
-        self.f.profile["call_wall"]["strike"] = target
+        self.f.use_perky(targets=(106.5, 107, target))
         plan = self.f.run_market()["suggestion"]
         self.assertEqual(plan["exit_price"], target)
         self.assertAlmostEqual(plan["exit_distance_pct"], 3)
-
-    def test_quality_still_blocks_even_with_distant_target(self):
-        self.f.structure["settings"]["min_ob_score"] = 3
-        self.assertIsNone(self.f.run_market()["suggestion"])
 
     def test_short_search_is_symmetric(self):
         f = self.f
         f.bars = [Candle(b.t, 210-b.o, 210-b.l, 210-b.h, 210-b.c, b.v, b.interval) for b in f.bars]
         f.structure["regime"] = "bearish"
-        f.structure["events"][0]["side"] = "short"
-        f.structure["zones"][0].update(side="short", low=108, high=112)
         f.structure["liquidity"] = [{**p, "side": "short", "price": 210-p["price"]} for p in f.structure["liquidity"]]
         quote = {"bid": 105.98, "ask": 106, "asof_ms": f.now}
         profile = {**f.profile, "spot":105.99, "put_wall":{"strike":102.5}}
-        plan = f.run_market(quote=quote, profile=profile, rules=replace(f.rules, market_mode="margin"))["suggestion"]
-        self.assertEqual((plan["tp1"],plan["tp2"]), (103.5,102))
-        self.assertGreater(plan["exit_distance_pct"],3)
+        rules = replace(f.rules, market_mode="margin")
+        f.use_perky(side="short", targets=(103.5, 103, 102))
+        plan = f.run_market(quote=quote, profile=profile, rules=rules)["suggestion"]
+        self.assertEqual((plan["tp1"], plan["tp2"], plan["exit_price"]), (103.5, 103, 102))
+        self.assertGreater(plan["exit_distance_pct"], 3)
+        f.use_perky(side="short", targets=(104, 103.5, 103))
+        result = f.run_market(quote=quote, profile=profile, rules=rules)
+        self.assertIsNone(result["suggestion"])
+        self.assertIn("exit_distance_below_minimum", f.codes(result))
 
     def test_setting_exposed_with_percent_units_and_invalid_values_rejected(self):
         field = next(f for f in field_groups({"strategy":asdict(self.f.rules)})["Perky SMC strategy"]
@@ -104,6 +92,7 @@ class ExitDistanceTests(unittest.TestCase):
         self.assertAlmostEqual(exit_distance_pct(100,97,"short"),3)
 
     def test_position_tp2_uses_recorded_entry_and_keeps_smc_price(self):
+        self.f.use_perky(targets=(106.5, 107, 108))
         confluence=self.f.run_market()["gex_context"]
         point=select_target([],[],rules_for_target(self.f.rules,"gex_smc"),"long",106.5,self.f.now,
                             confluence,exit_reference=self.f.quote["ask"])

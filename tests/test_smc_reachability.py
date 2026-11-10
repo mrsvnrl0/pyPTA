@@ -35,7 +35,7 @@ def context(now=NOW, symbol="BTC/USD", target=110):
 
 class ReachabilityTests(unittest.TestCase):
     def setUp(self):
-        self.rules=replace(Rules(),smc_reachability_mode="advisory")
+        self.rules=replace(Rules(),smc_reachability_mode="advisory",smc_reach_bias_minutes=1440)
         self.ctx=context()
 
     def assess(self,entry=98,target=110,side="long",ctx=None,rules=None,now=NOW,symbol="BTC/USD"):
@@ -146,7 +146,7 @@ class ReachabilityTests(unittest.TestCase):
         ctx=copy.deepcopy(self.ctx);ctx["bias"]="neutral";ctx["events"]=[]
         r=self.assess(ctx=ctx,rules=replace(self.rules,smc_reach_require_bias=False,smc_reach_require_cycle=False))
         self.assertTrue(r["passes"])
-        self.assertEqual(self.assess(ctx={},rules=Rules())["status"],"off")
+        self.assertEqual(self.assess(ctx={},rules=Rules(smc_reachability_mode="off"))["status"],"off")
 
     def test_fvg_is_known_only_on_third_close_and_ob_closed_through_is_not_mitigation(self):
         rules=replace(self.rules,smc_reach_atr_period=1,smc_reach_fvg_min_atr=0)
@@ -189,7 +189,7 @@ class ReachabilityTests(unittest.TestCase):
         self.assertIn("higher than",bad["error"])
 
     def test_advisory_qualification_and_targets_match_disabled_mode(self):
-        fixture=pine_fixture.PineGuidanceTests();fixture.setUp()
+        fixture=pine_fixture.PineGuidanceTests();fixture.setUp();fixture.use_perky()
         original=fixture.run_market()
         rules=replace(fixture.rules,smc_reachability_mode="advisory")
         result=fixture.run_market(rules=rules,reachability_context={"status":"unavailable","error":"Test outage"})
@@ -203,7 +203,7 @@ class ReachabilityTests(unittest.TestCase):
         self.assertIn("Target reachability (advisory)",holdings["outbox"][0]["text"])
 
     def test_require_mode_blocks_missing_evidence_but_advisory_does_not(self):
-        fixture=pine_fixture.PineGuidanceTests();fixture.setUp()
+        fixture=pine_fixture.PineGuidanceTests();fixture.setUp();fixture.use_perky()
         result=fixture.run_market(rules=replace(fixture.rules,smc_reachability_mode="enforce"))
         self.assertIsNone(result["suggestion"])
         self.assertIn("reachability_not_supported",fixture.codes(result))
