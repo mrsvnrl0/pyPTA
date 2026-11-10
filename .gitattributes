@@ -1,3 +1,6 @@
+# Normalise text line endings in the repository (LF); checkouts follow core.autocrlf.
+* text=auto
+
 # Preserve published model metadata and original Pine source bytes.
 /adaptive_crypto/models/parente_5_2.npz binary
 /adaptive_crypto/models/parente_5_2.json -text
