@@ -30,7 +30,7 @@ def validate_holding_target(position):
     setup_minutes = target.get("setup_minutes")
     if (type(target.get("selected_ms")) is not int or target["selected_ms"] < position["opened_ms"]
             or type(target.get("pivot_ms")) is not int or not 0 <= target["pivot_ms"] < target["selected_ms"]
-            or type(setup_minutes) is not int or setup_minutes not in {1, 5, 15, 30, 240}):
+            or type(setup_minutes) is not int or setup_minutes not in {1, 5, 15, 30, 60, 240}):
         raise DataError("Invalid holding take-profit chronology")
     if target["state"] == "reached":
         if type(target.get("reached_ms")) is not int or target["reached_ms"] < target["selected_ms"]:

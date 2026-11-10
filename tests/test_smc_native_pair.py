@@ -57,12 +57,12 @@ class HoldingTimeframeWhitelistTests(unittest.TestCase):
         }
 
     def test_supported_timeframes_are_accepted(self):
-        for minutes in (1, 5, 15, 30, 240):
+        for minutes in (1, 5, 15, 30, 60, 240):
             with self.subTest(minutes=minutes):
                 validate_holding_target(self.position(minutes))
 
     def test_invalid_timeframes_are_rejected(self):
-        for minutes in (10, 60, "30", True, None):
+        for minutes in (10, 120, "30", True, None):
             with self.subTest(minutes=minutes):
                 with self.assertRaises(DataError):
                     validate_holding_target(self.position(minutes))
@@ -73,7 +73,9 @@ class NativePairAlertTests(unittest.TestCase):
         document = {"outbox": []}
         market = {
             "suggestion": {"id": "pine:1", "side": "long", "entry_price": 0.045,
-                           "stop": 0.044, "nearest_target": 0.046, "tp2": None},
+                           "signal_entry_price": 0.043, "stop": 0.044,
+                           "tp1": 0.046, "tp2": 0.047, "tp3": 0.048,
+                           "nearest_target": 0.046},
             "guide": {"status": "qualified", "expires_ms": NOW + 30000},
             "structure_quality": {"break_label": "Medium", "live_score": 2, "touches": 1},
         }

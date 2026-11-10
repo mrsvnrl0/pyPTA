@@ -65,3 +65,37 @@ def monitor_pine_setups(document, asset, symbol, market, now):
                  alert_type="pine_setup", scope="market", position_ids=[], asset=asset,
                  symbol=symbol, title=title, summary=title, observed_ms=now,
                  expires_ms=guide["expires_ms"])
+
+
+def monitor_pine_alerts(document, asset, symbol, structure, now):
+    """Emit the Pine indicator alert conditions that are not entry setups."""
+    flags = structure.get("alerts") or {}
+    if structure.get("status") != "ready" or not flags:
+        return
+    interval = structure.get("interval_ms")
+    end = structure.get("last_closed_ms")
+    if not isinstance(interval, int) or not isinstance(end, int) or interval <= 0:
+        return
+    if end != now // interval * interval - 1:
+        return
+    close = structure.get("close")
+    if close is None:
+        return
+    currency = native_quote(symbol)
+    watched = (("✦ Golden Cross", "golden-cross"),
+               ("✦ Death Cross", "death-cross"),
+               ("✦ Full Bullish Alignment", "full-bullish"),
+               ("✦ Full Bearish Alignment", "full-bearish"))
+    for title, key in watched:
+        if not flags.get(title):
+            continue
+        event_id = f"pine:{key}:{symbol}:{end}"
+        if any(event["id"] == event_id for event in document["outbox"]):
+            continue
+        heading = f"{asset} · PERKY SMC {title.upper()}"
+        lines = [heading, f"{symbol} · {utc(now)}", f"Close {price(close, currency)}.",
+                 "Indicator alert from the SMC engine. No paper position or exchange order was opened."]
+        queue_event(document, event_id, "telegram", "\n".join(lines), now, {"alert": key})
+        document["outbox"][-1].update(alert_type="pine_indicator", scope="market", position_ids=[],
+                                      asset=asset, symbol=symbol, title=heading, summary=heading,
+                                      observed_ms=now, expires_ms=end + interval + 1)

@@ -16,7 +16,7 @@ Each selected Settings pair controls its SMC candles and chart through the chose
 
 Automatic entries require all of the following:
 
-- A current qualified Perky SMC plan produced by the published Filtered defaults.
+- A current qualified Perky sweep or internal CHoCH plan using the configured Filtered inputs. The app defaults to the balanced crypto preset; momentum marks do not supply trade brackets.
 - Current Parente BUY on the latest completed Binance 4H candle.
 - A fresh exact-pair price from the selected dashboard feed within the plan's stop/entry/target bracket, valid clocks and current monitoring history.
 - Available paper cash and the enabled allocation/risk checks.
@@ -65,3 +65,7 @@ Read-only artifact inspection and standalone Parente simulation are available th
 ## Position currency is independent of model currency
 
 For BTC/USDC in main Settings, SMC and paper/manual positions use BTC/USDC prices, stops and targets, with quantity in BTC. Manual holding P/L is in USDC; paper cash, fees, risks and realized P/L are in USD. Parente still classifies the original Binance BTC/USDT completed four-hour candles. Only its BUY/HOLD/SELL classification confirms or exits the selected-pair plan. Model weights, feature scaling and frozen volume calibration are unchanged. Assets absent from the trained calibration can still show SMC analysis, but Parente remains unavailable rather than inventing a new calibration. DVOL has a separate Deribit-only pair list.
+
+## SMC input preset
+
+The dashboard's `Rules` defaults apply a source-derived balanced crypto preset: a 1H SMC setup with 4H advisory reachability and fixed 5M stop monitoring. Parente still reads the original Binance spot/USDT completed 4H candles; the preset never changes those trained inputs. The sweep pivot length (7) and minimum score (5) are published Pine inputs, while the internal structure length and 25-bar cooldown stay at the source's hardcoded values. This is a heuristic starting point, not a backtested or TradingView-validated result. See `docs/perky_smc_port.md` for the exact override table and limitations.

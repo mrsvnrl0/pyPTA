@@ -1,32 +1,48 @@
 // Remember dismissed warnings and bind newly received notices only once.
+// Dismissals are keyed by engine + warning text, so reordering or deduplicating
+// notices keeps them dismissed, and they survive pages that render no notices.
 const boundNotices = new WeakSet();
+const dismissedWarnings = new Set();
 function bindWarnings() {
   const storageKey = 'adaptive-crypto-dismissed-warnings';
-  let dismissed = new Set();
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    if (Array.isArray(saved)) dismissed = new Set(saved.filter(id => typeof id === 'string'));
-  } catch (_) { /* Dismissal still works when browser storage is unavailable. */ }
-  const notices = Array.from(document.querySelectorAll('[data-warning-id]'));
-  const currentIds = new Set(notices.map(notice => notice.dataset.warningId));
-  dismissed = new Set([...dismissed].filter(id => currentIds.has(id)));
-  try { localStorage.setItem(storageKey, JSON.stringify([...dismissed])); }
-  catch (_) { /* Removed warnings need no persistent dismissal after a database purge. */ }
-  notices.forEach(notice => {
+  const mergeDismissed = () => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      if (Array.isArray(saved)) saved.forEach(id => { if (typeof id === 'string') dismissedWarnings.add(id); });
+    } catch (_) { /* Keep the in-memory dismissal set when browser storage is unavailable. */ }
+  };
+  const isLegacyMatch = (stored, engine, text) => {
+    const prefix = engine + ':';
+    if (!stored.startsWith(prefix)) return false;
+    const remainder = stored.slice(prefix.length);
+    const sep = remainder.indexOf(':');
+    if (sep === -1) return false;
+    return /^\d+$/.test(remainder.slice(0, sep)) && remainder.slice(sep + 1) === text;
+  };
+  const isDismissed = id => {
+    if (dismissedWarnings.has(id)) return true;
+    const boundary = id.indexOf(':');
+    if (boundary === -1) return false;
+    const engine = id.slice(0, boundary);
+    const text = id.slice(boundary + 1);
+    for (const stored of dismissedWarnings) {
+      if (isLegacyMatch(stored, engine, text)) return true;
+    }
+    return false;
+  };
+  mergeDismissed();
+  Array.from(document.querySelectorAll('[data-warning-id]')).forEach(notice => {
     const id = notice.dataset.warningId;
-    if (dismissed.has(id)) { notice.remove(); return; }
+    if (isDismissed(id)) { notice.remove(); return; }
     const button = notice.querySelector('.notice-dismiss');
     button.hidden = false;
     if (boundNotices.has(button)) return;
     boundNotices.add(button);
     button.addEventListener('click', () => {
-      try {
-        const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
-        if (Array.isArray(saved)) dismissed = new Set(saved);
-      } catch (_) { /* Retain this page's dismissal set if storage is unavailable. */ }
-      dismissed.add(id);
+      mergeDismissed();
+      dismissedWarnings.add(id);
       notice.remove();
-      try { localStorage.setItem(storageKey, JSON.stringify([...dismissed])); }
+      try { localStorage.setItem(storageKey, JSON.stringify([...dismissedWarnings])); }
       catch (_) { /* Keep the warning dismissed for this page even if saving fails. */ }
     });
   });

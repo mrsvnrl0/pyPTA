@@ -144,7 +144,7 @@ class BinanceFixture(BinanceSpotMarketData):
                                 {"baseAsset": "BAD", "quoteAsset": "USDC", "symbol": "BADUSDC",
                                 "status": "BREAK", "isSpotTradingAllowed": True}]}
         if endpoint == "ticker/bookTicker": return {"symbol": "XRPUSDC", "bidPrice": "2", "askPrice": "2.01"}
-        interval = {"5m": M5, "4h": H4}[params["interval"]]
+        interval = {"5m": M5, "1h": 3600000, "4h": H4}[params["interval"]]
         ticks = list(range(params["startTime"], params["endTime"] + 1, interval))
         if self.drop: ticks = ticks[:3] + ticks[4:]
         return [[t, "2", "3", "1", "2.5", "7", t + interval - 1, "17.5", 5, "3", "7.5", "0"] for t in ticks]

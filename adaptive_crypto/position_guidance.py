@@ -1,6 +1,5 @@
 """Three independent exit guides for manually recorded positions."""
 import copy
-from dataclasses import replace
 
 from .core import DataError, H4, finite
 from .gex_targets import select_target, rules_for_target

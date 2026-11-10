@@ -1,8 +1,8 @@
 """Consistent, position-specific wording for deterministic holding alerts."""
-from .core import DataError, finite, utc
+from .core import utc
 from .storage import queue_event
 from .take_profit_alerts import fresh_quote
-from .position_options import alerts_enabled, monitored_position
+from .position_options import alerts_enabled
 
 
 def exit_action(side):

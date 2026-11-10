@@ -6,9 +6,7 @@ saved one. The numerical proximity/basis limits are explicit model choices.
 import copy
 from dataclasses import replace
 
-from .core import DataError, exit_distance_pct, finite, validate_candles
-from .take_profit_alerts import fresh_quote
-from .gex_currency import profile_for_market, require_market_currency
+from .core import DataError, exit_distance_pct, finite
 
 MAX_AGE_MS = 300000
 

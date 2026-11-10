@@ -4,7 +4,7 @@
 <p>Save edits in the form above, then apply them here. Existing paper trades and actual positions retain their recorded levels and costs. SMC criteria change the displayed market analysis. Paper settings apply to the simulation. Currency-pair changes require a cleared paper account and no open holding/watch in the previous pair. Parente keeps its fixed Binance/USDT input contract.</p>
 <p class="muted">Settings file: <code>{{ s.administration.settings_file }}</code></p>
 <p class="muted">Backups keep one complete copy of settings and trading data in <code>backup/latest.zip</code>. Each new backup replaces the previous copy.</p>
-<p>For a fresh start, purge first, then apply settings. Purge backs up and clears all paper trades, pending orders, recorded holdings, buy watches and their history. Paper trading stays paused until you apply settings; market analysis continues. Paper cash then starts at the equity in your saved JSON.</p>
+<p>Purge backs up and clears all paper trades, pending orders, recorded holdings, buy watches and their history, then resets cached candle data. Settings are preserved and the dashboard refreshes with the current configuration. Paper cash restarts at the equity in your current applied settings. If paper trading was already paused, it stays paused until you apply settings.</p>
 <div class="strategy-control-actions">
 <form class="maintenance-form" method="post" action="{{ url_for('apply_strategy_settings') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -16,8 +16,8 @@
 {% if s.administration.paused %}<p class="wait"><strong>Paper trading paused.</strong> Apply settings to resume.</p>{% endif %}
 {% if s.administration.last_result %}<p>{{ s.administration.last_result.message }}</p><p class="muted">Backup saved: <code>{{ s.administration.last_result.backup }}</code></p>{% endif %}
 <dialog id="purge-dialog" aria-labelledby="purge-title">
-<h3 id="purge-title">Clear all positions and history?</h3>
-<p>This saves a backup, then clears all paper trades and orders, recorded holdings, buy watches and their history. Monitoring will pause until you apply settings.</p>
+<h3 id="purge-title">Clear positions, history and candle data?</h3>
+<p>This saves a backup, then clears all paper trades and orders, recorded holdings, buy watches and their history, and resets cached candle data. Settings are preserved and the dashboard refreshes with the current configuration. Paper trading stays paused if it was already paused.</p>
 <form class="maintenance-form" method="post" action="{{ url_for('purge_strategy_database') }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <input type="hidden" name="confirm" value="purge">

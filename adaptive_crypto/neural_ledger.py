@@ -17,6 +17,7 @@ from .currency_conversion import identity_fx, validate_fx
 
 VERSION = "smc-parente-paper-v2"
 ACCOUNT_CURRENCY = "USD"
+MANUAL_EXIT_MODES = ("stop_tp3_parente", "choch_bos", "parente_only")
 
 
 def _account_fx(symbol, fx, now):
@@ -242,6 +243,15 @@ def validate(document):
         raise DataError(f"Malformed neural ledger: {exc}") from exc
 
 
+def _dedupe_warnings(warnings):
+    """Keep each distinct warning once, preserving first-seen order."""
+    unique = []
+    for warning in warnings:
+        if warning not in unique:
+            unique.append(warning)
+    return unique
+
+
 def prepare_neural(source, assets, rules):
     backups = []
     if source is None:
@@ -254,7 +264,9 @@ def prepare_neural(source, assets, rules):
         if data["settings"] != asdict(rules):
             backups.append(f".pre-settings-{time.time_ns()}.json")
             data["settings"] = asdict(rules)
-            data["warnings"].append("Settings changed; recorded neural entries, stops, costs and consumed candles remain fixed.")
+            settings_warning = "Settings changed; recorded neural entries, stops, costs and consumed candles remain fixed."
+            if settings_warning not in data["warnings"]:
+                data["warnings"].append(settings_warning)
         changed_pairs = [name for name, cfg in assets.items()
                          if name in data["assets"] and data["assets"][name]["symbol"] != cfg["symbol"]]
         if any(data["assets"][name]["trades"] for name in changed_pairs):
@@ -271,6 +283,7 @@ def prepare_neural(source, assets, rules):
         for event in data["outbox"]:
             if event["status"] == "running":
                 event.update(status="uncertain", error="Restart interrupted delivery")
+    data["warnings"] = _dedupe_warnings(data["warnings"])
     validate(data)
     return data, backups
 
@@ -418,7 +431,7 @@ def open_combined_trade(document, name, signal, plan, quote, rules, now, *, fx=N
                  valid_until_ms=valid_until)
     return trade
 
-def normalize_manual_order(request_id, budget_mode, budget_usd=None, source_position_id=None, manual_price=None):
+def normalize_manual_order(request_id, budget_mode, budget_usd=None, source_position_id=None, manual_price=None, exit_mode=None):
     if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
         raise DataError("Invalid manual paper request ID")
     if budget_mode not in {"amount", "available"}:
@@ -441,7 +454,16 @@ def normalize_manual_order(request_id, budget_mode, budget_usd=None, source_posi
         if isinstance(manual_price, bool):
             raise DataError("Enter a positive manual entry price")
         order["manual_price"] = finite(manual_price, "manual entry price", 1e-15)
+    if exit_mode not in (None, ""):
+        if not isinstance(exit_mode, str) or exit_mode not in MANUAL_EXIT_MODES:
+            raise DataError("Choose a valid paper exit strategy")
+        order["exit_mode"] = exit_mode
     return order
+
+
+def effective_exit_mode(trade, default):
+    mode = (trade.get("manual_order") or {}).get("exit_mode")
+    return mode if mode in MANUAL_EXIT_MODES else default
 
 
 def find_manual_order(document, name, order):
@@ -472,8 +494,12 @@ def open_manual_trade(document, name, reading, quote, rules, now, order, *, fx=N
                 "entry_price_source": "manual_price" if "manual_price" in order else "live_ask"}
     trade = _record_entry(document, name, metadata, identity, quote, rules, now, order["budget_usd"],
                           entry_price=order.get("manual_price"), fx=fx)
-    document["assets"][name]["last_result"] = "Manual paper entry opened; waiting for a later NN SELL" + (
-        " or the recorded stop" if trade["stop"] is not None else "")
+    mode = effective_exit_mode(trade, getattr(rules, "paper_exit_mode", "stop_tp3_parente"))
+    result = ("Manual paper entry opened; waiting for an SMC CHoCH/BOS reversal" if mode == "choch_bos"
+              else "Manual paper entry opened; waiting for a later NN SELL")
+    if mode != "parente_only" and trade["stop"] is not None:
+        result += " or the recorded stop"
+    document["assets"][name]["last_result"] = result
     # Do not consume a candle: an older pending SELL must still exit older trades.
     # No entry notification is queued for this interactive action.
     return trade, True
@@ -530,14 +556,16 @@ def close_trade(document, trade, price, now, reason, *, exit_signal=None, fx=Non
         trade["exit_decision"] = copy.deepcopy(exit_signal)
     currency = trade["symbol"].split("/")[-1]
     trigger = {"stop": "SMC STOP" if trade["entry_origin"] == "smc_parente" else "RECORDED STOP",
-               "target": "SMC TARGET", "Parente SELL": "PARENTE SELL"}.get(reason, reason.upper())
+               "target": "SMC TARGET", "Parente SELL": "PARENTE SELL",
+               "choch_bos": "SMC CHoCH/BOS REVERSAL"}.get(reason, reason.upper())
     decision = trade.get("exit_decision")
     model_context = (f"Exit {_model_description(decision['model_id'])} | Binance spot/USDT 4H\n"
                      f"Exit decision candle close {utc(decision['signal_end']+1)}\n"
                      f"{_probabilities_text(decision)}" if decision is not None else
                      f"Entry confirmation: {_model_description(trade['model_id'])} | Binance spot/USDT 4H\n"
                      f"Entry decision candle close {utc(_entry_decision(trade)['signal_end']+1)}")
-    title = "SMC + PARENTE PAPER SELL" if trade.get("entry_origin") == "smc_parente" else "PARENTE PAPER SELL"
+    title = ("SMC + PARENTE PAPER EXIT · CHoCH/BOS" if reason == "choch_bos" else
+             "SMC + PARENTE PAPER SELL" if trade.get("entry_origin") == "smc_parente" else "PARENTE PAPER SELL")
     text = (f"{trade['asset']} #{trade['id'][:8]} | {title} | {trigger}\n"
             f"{trade['symbol']} | execution {utc(now)}\n{model_context}\n"
             f"Exit {fill:,.8f}; quantity {trade['quantity']:.8g}\n"

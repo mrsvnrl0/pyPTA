@@ -7,12 +7,12 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 import uuid
-from .core import H4, M5, ENGINE_VERSION, DataError, safe_error
+from .core import H4, M5, M15, ENGINE_VERSION, DataError, safe_error
 from .storage import portfolio
 from .market_feed import DashboardMarketData
 from .positions import PositionStore, position_pnl, validate_monitored_pairs
 from .position_alerts import exit_action
-from .position_options import POSITION_TYPES, monitored_position, position_type, target_basis
+from .position_options import POSITION_TYPES, monitored_position, position_type
 from .position_neural import PositionNeuralReader
 from .take_profit_alerts import fresh_quote
 from .gex import DeribitGEX
@@ -22,6 +22,31 @@ from .connections import Connections
 from .administration import ActivityGate
 from .feed_diagnostics import record_feed_observation
 from .currency_conversion import CurrencyConversions, validate_fx
+
+
+def _position_smc_indicators(pine, side=None):
+    """Expose the chart's newer SMC indicators for position context."""
+    if not isinstance(pine, dict) or pine.get("status") != "ready":
+        return {}
+    alerts = pine.get("alerts") or {}
+    signals = pine.get("signals") or []
+    signal = next((candidate for candidate in signals if candidate.get("side") == side), None) or pine.get("signal") or {}
+    features = signal.get("score_features") or {}
+    checks = {"order_block": bool(features.get("order_block_in_direction")),
+              "ema": bool(features.get("ema_trend")),
+              "choch": bool(features.get("choch_confirmed"))}
+    return {"golden_cross": bool(alerts.get("✦ Golden Cross")),
+            "death_cross": bool(alerts.get("✦ Death Cross")),
+            "full_bullish": bool(alerts.get("✦ Full Bullish Alignment")),
+            "full_bearish": bool(alerts.get("✦ Full Bearish Alignment")),
+            "signal_kind": signal.get("kind"),
+            "signal_side": signal.get("side"),
+            "score": signal.get("score"),
+            "minimum_score": signal.get("minimum_score"),
+            "qualifies": bool(signal.get("qualifies")),
+            "checks": checks,
+            "checks_passed": sum(checks.values()),
+            "score_parts": signal.get("score_parts") or {}}
 
 
 class DashboardRuntime:
@@ -90,7 +115,7 @@ class DashboardRuntime:
         from .smc_runtime import unavailable_smc
         from .pine_guidance import analyse_pine_market
         from .smc_position_context import monitor_smc_structure
-        from .pine_alerts import monitor_pine_setups
+        from .pine_alerts import monitor_pine_setups, monitor_pine_alerts
         setup_interval = self.rules.smc_setup_minutes * 60000
         for name, cfg in self.assets.items():
             errors, cache = {}, {}
@@ -113,6 +138,20 @@ class DashboardRuntime:
                 except Exception as exc:
                     cache[interval] = []
                     errors[f"{interval // 60000}m"] = safe_error(exc)
+            # Independent 15M/1H/4H context feeds for the source MTF dashboard.
+            # Failures here omit a frame without invalidating the selected chart.
+            context_feeds = {}
+            for interval in (M15, 3_600_000, H4):
+                if interval in cache:
+                    if cache[interval]:
+                        context_feeds[interval] = cache[interval]
+                    continue
+                try:
+                    cache[interval] = self.provider.candles(cfg["symbol"], interval, now)
+                    if cache[interval]:
+                        context_feeds[interval] = cache[interval]
+                except Exception:
+                    cache[interval] = []
             try:
                 profile = self.gex.snapshot(name)
             except Exception as exc:
@@ -146,7 +185,7 @@ class DashboardRuntime:
             try:
                 if errors.get("clock") or errors.get(f"{self.rules.smc_setup_minutes}m"):
                     raise DataError(errors.get("clock") or errors[f"{self.rules.smc_setup_minutes}m"])
-                pine = run_perky_strategy(high, observed, self.rules)
+                pine = run_perky_strategy(high, observed, self.rules, context_feeds=context_feeds)
             except Exception as exc:
                 pine = unavailable_smc(self.rules, observed, safe_error(exc))
             structure = self.positions.transaction(lambda doc: monitor_smc_structure(
@@ -173,9 +212,12 @@ class DashboardRuntime:
                           account_conversion_error=fx_error)
             market["gex_context"]["pine_structure"] = pine
             self.positions.transaction(lambda doc: monitor_pine_setups(doc, name, cfg["symbol"], market, observed))
+            self.positions.transaction(lambda doc: monitor_pine_alerts(doc, name, cfg["symbol"], pine, observed))
             with self.lock:
                 self.pine_charts[name] = {"asset": name, "symbol": cfg["symbol"],
                     "interval_ms": setup_interval, "now_ms": observed,
+                    "chart_settings": {"show_ema": self.rules.perky_show_ema,
+                                       "cross_min_bars": self.rules.perky_cross_min_bars},
                     "expires_ms": high[-1].end + high[-1].interval + 1 if high and pine.get("status") == "ready" else observed,
                     "candles": [{**asdict(b), "end": b.end} for b in high], "structure": copy.deepcopy(pine),
                     "structure_quality": copy.deepcopy(market.get("structure_quality", {})),
@@ -322,6 +364,7 @@ class DashboardRuntime:
             structure = holdings.get("market_structure", {}).get(asset)
             position["structure_quality"] = copy.deepcopy(row.get("structure_quality", {}))
             position["structure_quality_current"] = bool(structure and not structure.get("error") and structure.get("expires_ms",0)>now)
+            position["smc_indicators"] = _position_smc_indicators(row.get("pine_structure") or {}, position["side"])
             from .smc_reachability import assess_target
             position["target_reachability"] = {method: assess_target(row.get("reachability_context"),
                 quote["bid" if position["side"] == "long" else "ask"] if quote else None,
@@ -350,7 +393,7 @@ class DashboardRuntime:
         return {"engine": ENGINE_VERSION, "data": data, "state": state,
                 "is_neural": self.is_neural, "is_combined": self.is_combined, "market": market,
                 "neural_model": (self._public_neural_model() if self.engine.model else None),
-                "is_smc": self.is_smc, "setup_minutes": self.high_interval//60000,
+                "is_smc": self.is_smc, "setup_minutes": self.rules.smc_setup_minutes,
                 "entry_minutes": self.low_interval//60000,
                 "holdings": holdings, "position_errors": position_errors,
                 "portfolio": portfolio(state), "updated_ms": updated, "error": self.error,

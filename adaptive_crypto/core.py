@@ -6,7 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
 
@@ -58,19 +58,20 @@ class Rules:
     nn_model_id: str = "parente_mlp_v1"
     nn_limitations: bool = True
     nn_stop_loss: float = 0.10
+    paper_exit_mode: str = "stop_tp3_parente"
     market_mode: str = "spot"
     market_data_source: str = "deribit_first"
-    perky_sweep_len: int = 5
+    perky_sweep_len: int = 7
     perky_internal_len: int = 5
     perky_swing_len: int = 50
-    perky_min_score: int = 4
+    perky_min_score: int = 5
     perky_htf_agreement: int = 0
     perky_cooldown_bars: int = 25
     perky_score_sweep: bool = True
     perky_score_choch: bool = True
     perky_score_fvg: bool = True
     perky_score_ob: bool = True
-    perky_score_killzone: bool = True
+    perky_score_killzone: bool = False
     perky_score_ema: bool = True
     perky_score_rsi: bool = True
     perky_score_htf: bool = True
@@ -80,18 +81,20 @@ class Rules:
     perky_require_fvg: bool = False
     perky_require_ob: bool = False
     perky_require_choch: bool = False
-    perky_require_smc_bias: bool = False
-    perky_ema_filter: bool = False
-    perky_rsi_filter: bool = False
+    perky_require_smc_bias: bool = True
+    perky_ema_filter: bool = True
+    perky_rsi_filter: bool = True
+    perky_show_ema: bool = True
+    perky_cross_min_bars: int = 20
     perky_stop_mode: str = "Structure"
-    perky_stop_atr_mult: float = 0.5
-    perky_structure_sl_buffer_atr: float = 0.25
-    smc_setup_minutes: int = 30
+    perky_stop_atr_mult: float = 1.5
+    perky_structure_sl_buffer_atr: float = 0.5
+    smc_setup_minutes: int = 60
     smc_stop_buffer_bps: float = 1.0
     smc_tp_alert_bps: float = 10.0
     smc_min_exit_distance_pct: float = 0.0
-    smc_reachability_mode: str = "off"
-    smc_reach_bias_minutes: int = 1440
+    smc_reachability_mode: str = "advisory"
+    smc_reach_bias_minutes: int = 240
     smc_reach_lookback_bars: int = 60
     smc_reach_swing_len: int = 3
     smc_reach_atr_period: int = 14
@@ -129,23 +132,26 @@ class Rules:
     def validate(self):
         bounds={"perky_sweep_len":(1,50),"perky_internal_len":(1,20),"perky_swing_len":(10,200),
                 "perky_min_score":(0,10),"perky_htf_agreement":(0,4),"perky_cooldown_bars":(5,300),
+                "perky_cross_min_bars":(0,300),
                 "smc_reach_lookback_bars":(15,200), "smc_reach_swing_len":(2,20), "smc_reach_atr_period":(1,50),
                 "smc_reach_event_bars":(2,600), "smc_reach_balance_bars":(2,20)}
         bool_keys={"nn_limitations","smc_gex_targets","smc_reach_require_bias","smc_reach_require_cycle",
                    "perky_gate_all","perky_killzone_only","perky_require_fvg","perky_require_ob",
                    "perky_require_choch","perky_require_smc_bias","perky_ema_filter","perky_rsi_filter",
+                   "perky_show_ema",
                    "perky_score_sweep","perky_score_choch","perky_score_fvg","perky_score_ob",
                    "perky_score_killzone","perky_score_ema","perky_score_rsi","perky_score_htf","perky_score_volume"}
         for key,value in asdict(self).items():
-            if key in {"strategy_model","nn_model_id","market_mode","market_data_source","smc_reachability_mode","perky_stop_mode"}:
+            if key in {"strategy_model","nn_model_id","market_mode","market_data_source","smc_reachability_mode","perky_stop_mode","paper_exit_mode"}:
                 allowed={"strategy_model":{"neural_network"},"nn_model_id":{"parente_mlp_v1"},
                          "market_mode":{"spot","margin"},"market_data_source":{"deribit_first","binance"},
-                         "perky_stop_mode":{"Structure","ATR"}, "smc_reachability_mode":{"off","advisory","enforce"}}[key]
+                         "perky_stop_mode":{"Structure","ATR"}, "smc_reachability_mode":{"off","advisory","enforce"},
+                         "paper_exit_mode":{"stop_tp3_parente","choch_bos","parente_only"}}[key]
                 if not isinstance(value,str) or value not in allowed:raise DataError("Invalid "+key)
             elif key in bool_keys:
                 if type(value) is not bool:raise DataError(key+" must be true or false")
             elif key=="smc_setup_minutes":
-                if type(value) is not int or value not in {1,5,15,30,240}:raise DataError("Choose a supported SMC chart timeframe")
+                if type(value) is not int or value not in {1,5,15,30,60,240}:raise DataError("Choose a supported SMC chart timeframe")
             elif key == "smc_reach_bias_minutes":
                 if type(value) is not int or value not in {240,1440}:
                     raise DataError("Reachability bias timeframe must be 240 or 1440 minutes")

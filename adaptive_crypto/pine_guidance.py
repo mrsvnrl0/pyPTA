@@ -253,10 +253,20 @@ def analyse_pine_market(structure, bars, quote, rules, now, symbol, profile=None
             strategy = result["smc_" + side]
             current = next((item for item in current_signals if item.get("side") == side), None)
             candidate = current or next((item for item in current_candidates if item.get("side") == side), None)
+            if current is not None and current.get("kind") == "MOMENTUM":
+                # Pine momentum is a marker/alert only; it never produces a
+                # structural bracket or an automatic paper entry.
+                strategy["setup"] = copy.deepcopy(current)
+                strategy["status"] = "INFORMATIONAL"
+                strategy["checks"].append(check("perky_signal", "Momentum shift recorded (informational, no bracket)",
+                    True, "Momentum shift", "Momentum marker on the completed candle", end))
+                if result["momentum"] is None:
+                    result["momentum"] = copy.deepcopy(current)
+                continue
             strategy["setup"] = copy.deepcopy(candidate)
             signal_check = check("perky_signal", "Current completed Perky entry signal is qualified",
                 bool(current), candidate.get("kind") if candidate else "No signal on latest completed candle",
-                "Sweep, CHoCH or momentum signal with Filtered-mode gates", end)
+                "Sweep or internal CHoCH entry signal with Filtered-mode gates", end)
             strategy["checks"].append(signal_check)
             if candidate:
                 score_check = check("perky_score", "Perky confluence score meets the configured minimum",
@@ -275,7 +285,7 @@ def analyse_pine_market(structure, bars, quote, rules, now, symbol, profile=None
                     strategy["status"] = "WAITING FOR PERKY FILTERED-MODE QUALIFICATION"
                     continue
             else:
-                block(side, "perky_signal_missing", "No Perky sweep, internal CHoCH or momentum entry fired on the latest completed candle")
+                block(side, "perky_signal_missing", "No Perky sweep or internal CHoCH entry fired on the latest completed candle")
                 strategy["status"] = "WAITING FOR A CURRENT PERKY SIGNAL"
                 continue
             long = side == "long"

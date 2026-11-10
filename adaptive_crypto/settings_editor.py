@@ -18,8 +18,11 @@ CHOICES = {
                            ("binance", "Binance spot")],
     "perky_stop_mode": [("Structure", "Structure stop"), ("ATR", "ATR stop")],
     "market_mode": [("spot", "Spot"), ("margin", "Margin")],
+    "paper_exit_mode": [("stop_tp3_parente", "Stop, TP3 and Parente SELL"),
+                        ("choch_bos", "Stop, TP3 and CHoCH/BOS reversal"),
+                        ("parente_only", "Parente SELL only")],
     "smc_setup_minutes": [(1, "1 minute"), (5, "5 minutes"), (15, "15 minutes"),
-                          (30, "30 minutes"), (240, "4 hours")],
+                          (30, "30 minutes"), (60, "1 hour"), (240, "4 hours")],
 }
 
 
@@ -43,7 +46,7 @@ def field_groups(document):
     defaults = asdict(Rules())
     general = {"fee_rate", "slippage_rate", "paper_equity", "paper_floor",
                "risk_per_trade", "max_total_risk", "max_allocation", "minimum_notional", "max_spread_bps"}
-    neural = {"nn_limitations", "nn_stop_loss"}
+    neural = {"nn_limitations", "nn_stop_loss", "paper_exit_mode"}
     structure = {"smc_setup_minutes", "smc_stop_buffer_bps", "smc_tp_alert_bps",
                  "smc_gex_alignment_bps", "smc_gex_max_basis_bps", "smc_min_exit_distance_pct"}
     for key, value in document["strategy"].items():
@@ -86,6 +89,8 @@ def field_groups(document):
                  "perky_require_smc_bias": "Require aligned SMC bias",
                  "perky_ema_filter": "Require EMA trend alignment",
                  "perky_rsi_filter": "Block exhausted RSI entries",
+                 "perky_show_ema": "Show EMA lines and golden/death cross labels",
+                 "perky_cross_min_bars": "Minimum bars between cross labels",
                  "perky_stop_mode": "Stop calculation",
                  "perky_stop_atr_mult": "ATR stop distance multiplier",
                  "perky_structure_sl_buffer_atr": "Structure stop buffer (ATR)",
@@ -114,7 +119,8 @@ def field_groups(document):
                  "smc_reach_require_bias": "Require aligned higher-timeframe bias",
                  "smc_reach_require_cycle": "Require confirmed liquidity-cycle evidence",
                  "nn_limitations": "Apply paper account limits",
-                 "nn_stop_loss": "Manual paper fallback stop fraction"}.get(key, label)
+                 "nn_stop_loss": "Manual paper fallback stop fraction",
+                 "paper_exit_mode": "Paper exit strategy"}.get(key, label)
         kind = type(defaults[key])
         groups[group].append({"key": key, "label": label,
                               "value": value, "kind": "bool" if kind is bool else "int" if kind is int else "number" if kind is float else "text",

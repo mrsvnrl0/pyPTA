@@ -1,5 +1,5 @@
 """Explicit user-funded NN paper entries; called under exclusive runtime activity."""
-from .core import DataError, H4, M5, validate_candles
+from .core import DataError, M5, validate_candles
 from .neural_ledger import find_manual_order, normalize_manual_order, open_manual_trade
 from .neural_engine import current_signal
 from .take_profit_alerts import fresh_quote
@@ -83,7 +83,7 @@ def register_manual_paper_routes(app, runtime, payload):
     def open_manual_paper_position():
         try:
             with runtime.activity_gate.maintenance():
-                body = payload({"asset", "request_id", "budget_mode"}, {"budget_usd", "source_position_id", "manual_price"})
+                body = payload({"asset", "request_id", "budget_mode"}, {"budget_usd", "source_position_id", "manual_price", "exit_mode"})
                 asset = body.pop("asset")
                 body.pop("csrf_token", None)
                 trade, created = create_manual_paper(runtime, asset, **body)

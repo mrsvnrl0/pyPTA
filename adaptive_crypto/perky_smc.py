@@ -234,7 +234,7 @@ def _htf_bias_series(bars):
 
 
 class _PerkyEngine:
-    def __init__(self, bars, settings):
+    def __init__(self, bars, settings, context_feeds=None):
         self.bars = bars
         self.settings = settings
         self.interval = bars[-1].interval
@@ -248,7 +248,16 @@ class _PerkyEngine:
             else:
                 self.parsed_highs.append(bar.h)
                 self.parsed_lows.append(bar.l)
-        self.htf_bias = _htf_bias_series(bars)
+        if context_feeds is None:
+            # Legacy offline callers without independent context feeds keep the
+            # causal approximation; full alignment still requires all four frames.
+            self.htf_bias = _htf_bias_series(bars)
+        else:
+            # Any supplied mapping (including an empty one) is authoritative:
+            # missing frames stay missing instead of being fabricated from the
+            # chart, and a missing helper is a real dependency error.
+            from .pine_mtf import build_bias_series
+            self.htf_bias = build_bias_series(bars, context_feeds)
         self.rsi = _rsi(bars)
         closes = [bar.c for bar in bars]
         fast_len, slow_len = ((9, 21) if self.interval < 300_000 else (50, 200))
@@ -263,14 +272,25 @@ class _PerkyEngine:
         self.last_long_entry = self.last_short_entry = -10**9
         self.cumulative_gap_body = 0.0
         self.latest = None
+        self._last_candidates = []
+        self._last_fired = []
+        self._pre_fvg_long = self._pre_fvg_short = None
+        self._pre_ob_long = self._pre_ob_short = None
+        self.in_long = False
+        self.in_short = False
+        self._exit_long = False
+        self._exit_short = False
+        # Per-bar structural alert flags for the latest completed candle.
+        self._bar_alerts = {"internal_bullish_ob": False, "internal_bearish_ob": False,
+                            "bullish_fvg": False, "bearish_fvg": False}
 
     @staticmethod
     def _new_structure_state():
         return {"leg": 0, "high": None, "low": None, "bias": 0}
 
-    def _update_structure(self, index, size, state, internal):
+    def _confirm_structure_pivot(self, index, size, state, internal):
         if index < size:
-            return []
+            return
         candidate = index - size
         highs = [bar.h for bar in self.bars[index - size + 1:index + 1]]
         lows = [bar.l for bar in self.bars[index - size + 1:index + 1]]
@@ -286,6 +306,8 @@ class _PerkyEngine:
                 self.swing_points.append({"price": state[key]["price"],
                     "bar_ms": state[key]["bar_ms"], "known_ms": self.bars[index].end,
                     "known_index": index, "side": "long" if key == "high" else "short"})
+
+    def _detect_structure_breaks(self, index, state, internal):
         bar = self.bars[index]
         previous_close = self.bars[index - 1].c if index else bar.c
         found = []
@@ -353,19 +375,24 @@ class _PerkyEngine:
         self.sweep_lows = [point for point in self.sweep_lows if not point["mitigated"] and index - point["bar"] <= 2000]
         return fired
 
-    def _update_fvgs(self, index):
+    def _delete_invalid_fvgs(self, index):
         bar = self.bars[index]
         self.fvgs = [gap for gap in self.fvgs if not
                      (bar.l < gap["bottom"] if gap["bias"] == 1 else bar.h > gap["top"])]
+
+    def _create_fvgs(self, index):
+        bar = self.bars[index]
         if index >= 2:
             previous = self.bars[index - 1]
             delta = (previous.c - previous.o) / (previous.o * 100) if previous.o else 0.0
             self.cumulative_gap_body += abs(delta)
             threshold = self.cumulative_gap_body / index * 2 if index > 0 else 0.0
             if bar.l > self.bars[index - 2].h and previous.c > self.bars[index - 2].h and delta > threshold:
+                self._bar_alerts["bullish_fvg"] = True
                 self.fvgs.insert(0, {"bias": 1, "top": bar.l, "bottom": self.bars[index - 2].h,
                                      "known_ms": bar.end})
             if bar.h < self.bars[index - 2].l and previous.c < self.bars[index - 2].l and -delta > threshold:
+                self._bar_alerts["bearish_fvg"] = True
                 self.fvgs.insert(0, {"bias": -1, "top": self.bars[index - 2].l, "bottom": bar.h,
                                      "known_ms": bar.end})
         del self.fvgs[100:]
@@ -375,20 +402,95 @@ class _PerkyEngine:
         kept = []
         for block in self.order_blocks:
             crossed = bar.h > block["high"] if block["bias"] == -1 else bar.l < block["low"]
+            if crossed:
+                # Pine alerts "bullish internal OB" when a bullish block is traded through
+                # from above, and "bearish internal OB" for the bearish mirror case.
+                self._bar_alerts["internal_bullish_ob" if block["bias"] == 1 else "internal_bearish_ob"] = True
             if not crossed:
                 kept.append(block)
         self.order_blocks = kept
+
+    def _in_fvg(self, direction, index):
+        bar = self.bars[index]
+        return any(gap["bias"] == direction and gap["bottom"] <= bar.c <= gap["top"] for gap in self.fvgs)
+
+    def _near_ob(self, direction, index):
+        atr = self.atr200[index]
+        if atr is None:
+            return False
+        bar = self.bars[index]
+        return any(block["bias"] == direction and
+                   (block["low"] <= bar.c <= block["high"] + atr * 2 if direction == 1
+                    else block["low"] - atr * 2 <= bar.c <= block["high"])
+                   for block in self.order_blocks)
+
+    def _nearest_fvg_target(self, direction, index, atr):
+        bar = self.bars[index]
+        if direction == 1:
+            result = bar.c + atr
+            for gap in self.fvgs:
+                if gap["bias"] == 1 and gap["bottom"] > bar.c and gap["bottom"] < result:
+                    result = gap["bottom"]
+            return result
+        result = bar.c - atr
+        for gap in self.fvgs:
+            if gap["bias"] == -1 and gap["top"] < bar.c and gap["top"] > result:
+                result = gap["top"]
+        return result
+
+    def _nearest_ob_target(self, direction, index, atr):
+        bar = self.bars[index]
+        if direction == 1:
+            result = bar.c + atr * 1.5
+            for block in self.order_blocks:
+                if block["bias"] == -1 and block["low"] > bar.c and block["low"] < result:
+                    result = block["low"]
+            return result
+        result = bar.c - atr * 1.5
+        for block in self.order_blocks:
+            if block["bias"] == 1 and block["high"] < bar.c and block["high"] > result:
+                result = block["high"]
+        return result
+
+    def _update_exit_state(self, index, events):
+        """Port Pine's inLong/inShort state machine and its CHoCH/BOS exit flags."""
+        bull_bos = any(event.get("kind") == "BOS" and event.get("side") == "long" for event in events)
+        bear_bos = any(event.get("kind") == "BOS" and event.get("side") == "short" for event in events)
+        bull_choch = any(event.get("kind") == "CHoCH" and event.get("side") == "long"
+                         and event.get("structure") == "internal" for event in events)
+        bear_choch = any(event.get("kind") == "CHoCH" and event.get("side") == "short"
+                         and event.get("structure") == "internal" for event in events)
+
+        fvg_bull = self._in_fvg(1, index) if self.settings.require_fvg else True
+        fvg_bear = self._in_fvg(-1, index) if self.settings.require_fvg else True
+        ob_bull = self._near_ob(1, index) if self.settings.require_ob else True
+        ob_bear = self._near_ob(-1, index) if self.settings.require_ob else True
+
+        # Pine computes the exit booleans from the PREVIOUS inLong/inShort state,
+        # before this bar's CHoCH entry flips (Pine 1210-1224). A CHoCH that flips
+        # direction therefore still emits the opposite position's exit.
+        self._exit_long = self.in_long and (bear_bos or bear_choch)
+        self._exit_short = self.in_short and (bull_bos or bull_choch)
+
+        if self.last_bull_choch and not self.in_long and fvg_bull and ob_bull:
+            self.in_long, self.in_short = True, False
+        if self.last_bear_choch and not self.in_short and fvg_bear and ob_bear:
+            self.in_short, self.in_long = True, False
+        if self._exit_long:
+            self.in_long = False
+        if self._exit_short:
+            self.in_short = False
 
     def _score(self, side, sweep, atr200, htf, index):
         bar = self.bars[index]
         direction = 1 if side == "long" else -1
         in_fvg = any(gap["bias"] == direction and gap["bottom"] <= bar.c <= gap["top"] for gap in self.fvgs)
-        near_ob = False
+        matching_ob = None
         if atr200 is not None:
-            near_ob = any(block["bias"] == direction and
-                          (block["low"] <= bar.c <= block["high"] + atr200 * 2 if direction == 1
-                           else block["low"] - atr200 * 2 <= bar.c <= block["high"])
-                          for block in self.order_blocks)
+            matching_ob = next((block for block in self.order_blocks if block["bias"] == direction and
+                                (block["low"] <= bar.c <= block["high"] + atr200 * 2 if direction == 1
+                                 else block["low"] - atr200 * 2 <= bar.c <= block["high"])), None)
+        near_ob = matching_ob is not None
         minute = datetime.fromtimestamp(bar.t / 1000, timezone.utc).hour * 60 + datetime.fromtimestamp(bar.t / 1000, timezone.utc).minute
         in_kz = 8 * 60 <= minute < 10 * 60 or 13 * 60 + 30 <= minute < 15 * 60 + 30
         fast = self.ema_fast[index]
@@ -416,26 +518,26 @@ class _PerkyEngine:
                    "volume_above_average": (1, self.settings.score_volume)}
         parts = {name: weight if features[name] and enabled else 0
                  for name, (weight, enabled) in weights.items()}
-        return sum(parts.values()), parts, {"count": htf_count, "available": len(htf)}, features
+        order_block = ({"low": matching_ob["low"], "high": matching_ob["high"],
+                        "known_ms": matching_ob["known_ms"]} if matching_ob else None)
+        return sum(parts.values()), parts, {"count": htf_count, "available": len(htf)}, features, order_block
 
     def _targets(self, side, atr, index):
         bar = self.bars[index]
         long = side == "long"
         if long:
-            fvg = [gap["bottom"] for gap in self.fvgs if gap["bias"] == 1 and gap["bottom"] > bar.c]
-            ob = [block["low"] for block in self.order_blocks if block["bias"] == -1 and block["low"] > bar.c]
+            # Pine captures FVG/OB targets from pre-update zone arrays with a
+            # close±ATR (FVG) and close±1.5ATR (OB) cap; swing remains current.
+            t1 = self._pre_fvg_long if self._pre_fvg_long is not None else bar.c + atr
+            t2 = self._pre_ob_long if self._pre_ob_long is not None else bar.c + atr * 1.5
             swing = self.swing["high"]["price"] if self.swing["high"] else None
-            targets = [min(fvg) if fvg else bar.c + atr,
-                       min(ob) if ob else bar.c + atr * 1.5,
-                       swing if swing is not None else bar.c + atr * 2]
-            return sorted(targets)
-        fvg = [gap["top"] for gap in self.fvgs if gap["bias"] == -1 and gap["top"] < bar.c]
-        ob = [block["high"] for block in self.order_blocks if block["bias"] == 1 and block["high"] < bar.c]
+            t3 = swing if swing is not None else bar.c + atr * 2
+            return sorted([t1, t2, t3])
+        t1 = self._pre_fvg_short if self._pre_fvg_short is not None else bar.c - atr
+        t2 = self._pre_ob_short if self._pre_ob_short is not None else bar.c - atr * 1.5
         swing = self.swing["low"]["price"] if self.swing["low"] else None
-        targets = [max(fvg) if fvg else bar.c - atr,
-                   max(ob) if ob else bar.c - atr * 1.5,
-                   swing if swing is not None else bar.c - atr * 2]
-        return sorted(targets, reverse=True)
+        t3 = swing if swing is not None else bar.c - atr * 2
+        return sorted([t1, t2, t3], reverse=True)
 
     def _stop(self, side, signal_price, entry_price, atr, index):
         if self.settings.stop_mode == "ATR":
@@ -454,114 +556,265 @@ class _PerkyEngine:
 
     def feed(self, index):
         bar = self.bars[index]
+        self._bar_alerts = {"internal_bullish_ob": False, "internal_bearish_ob": False,
+                            "bullish_fvg": False, "bearish_fvg": False}
         self._last_candidates = []
         self._last_fired = []
         self.latest = None
+
+        # Phase 1 (Pine 922-1012): detect sweeps and capture prior-state inputs
+        # before any FVG/OB/structure mutation.
         sweeps = self._update_sweeps(index)
-        events = self._update_structure(index, self.settings.swing_len, self.swing, False)
-        internal_events = self._update_structure(index, self.settings.internal_len, self.internal, True)
-        events.extend(internal_events)
+        green_sweep = any(item["side"] == "long" for item in sweeps)
+        red_sweep = any(item["side"] == "short" for item in sweeps)
+
+        prior_bias_bull = self.internal["bias"] == 1
+        prior_bias_bear = self.internal["bias"] == -1
+
+        ema_long_ok = (not self.settings.ema_filter) or bar.c > self.ema_fast[index]
+        ema_short_ok = (not self.settings.ema_filter) or bar.c < self.ema_fast[index]
+        rsi = self.rsi[index]
+        rsi_long_ok = (not self.settings.rsi_filter) or not (rsi is not None and rsi >= 70)
+        rsi_short_ok = (not self.settings.rsi_filter) or not (rsi is not None and rsi <= 30)
+
+        fvg_bull_pre = self._in_fvg(1, index) if self.settings.require_fvg else True
+        fvg_bear_pre = self._in_fvg(-1, index) if self.settings.require_fvg else True
+        ob_bull_pre = self._near_ob(1, index) if self.settings.require_ob else True
+        ob_bear_pre = self._near_ob(-1, index) if self.settings.require_ob else True
+        choch_bull_pre = self.last_bull_choch if self.settings.require_choch else True
+        choch_bear_pre = self.last_bear_choch if self.settings.require_choch else True
+        bias_bull_pre = prior_bias_bull if self.settings.require_smc_bias else True
+        bias_bear_pre = prior_bias_bear if self.settings.require_smc_bias else True
+
+        recent = self.bars[max(0, index - 10):index]
+        expansion_up = bool(recent and bar.c > max(item.h for item in recent))
+        expansion_down = bool(recent and bar.c < min(item.l for item in recent))
+        shared_allowed = (index - self.last_entry >= self.settings.cooldown_bars or
+                          (index - self.last_entry >= 5 and (expansion_up or expansion_down)))
+
+        sweep_long_raw = green_sweep and bias_bull_pre and choch_bull_pre and fvg_bull_pre and ob_bull_pre and ema_long_ok and rsi_long_ok and shared_allowed
+        sweep_short_raw = red_sweep and bias_bear_pre and choch_bear_pre and fvg_bear_pre and ob_bear_pre and ema_short_ok and rsi_short_ok and shared_allowed
+
+        # Pre-update target capture (Pine 524-559): nearest FVG/OB with caps.
+        atr = self.atr[index]
+        if atr is not None and atr > 0:
+            self._pre_fvg_long = self._nearest_fvg_target(1, index, atr)
+            self._pre_fvg_short = self._nearest_fvg_target(-1, index, atr)
+            self._pre_ob_long = self._nearest_ob_target(1, index, atr)
+            self._pre_ob_short = self._nearest_ob_target(-1, index, atr)
+        else:
+            self._pre_fvg_long = self._pre_fvg_short = None
+            self._pre_ob_long = self._pre_ob_short = None
+
+        # Phase 2 (Pine 1148-1170): confirm both pivots, then internal breaks,
+        # then swing breaks, so the internal skip compare sees the new swing pivot.
+        self._delete_invalid_fvgs(index)
+        self._confirm_structure_pivot(index, self.settings.swing_len, self.swing, False)
+        self._confirm_structure_pivot(index, self.settings.internal_len, self.internal, True)
+        internal_events = self._detect_structure_breaks(index, self.internal, True)
+        swing_events = self._detect_structure_breaks(index, self.swing, False)
+        events = swing_events + internal_events
+        self._update_order_blocks(index)
+        self._create_fvgs(index)
+
+        # Persistent CHoCH update (Pine 1198-1203) precedes entry/exit evaluation.
         for event in events:
             self.events.append(event)
             if event["structure"] == "internal" and event["kind"] == "CHoCH":
                 self.last_bull_choch = event["side"] == "long"
                 self.last_bear_choch = event["side"] == "short"
-        self._update_order_blocks(index)
-        self._update_fvgs(index)
-        atr = self.atr[index]
+
+        # Phase 3 (Pine 1210-1224): exits from old state, then entry flips.
+        self._update_exit_state(index, events)
+
         if atr is None or atr <= 0:
             self.latest = None
             return
+
         htf = self.htf_bias[index]
-        raw = []
-        if sweeps:
-            raw.extend(sweeps)
-        for event in internal_events:
-            if event["kind"] == "CHoCH":
-                raw.append({**event, "signal_price": bar.l if event["side"] == "long" else bar.h})
+
+        # Post-update score and quality (Pine 1267-1275).
+        score_long, parts_long, htf_long, features_long, ob_long = self._score("long", green_sweep, self.atr200[index], htf, index)
+        score_short, parts_short, htf_short, features_short, ob_short = self._score("short", red_sweep, self.atr200[index], htf, index)
+        qual_long = (score_long >= self.settings.min_score and htf_long["count"] >= self.settings.htf_agreement
+                     and (not self.settings.killzone_only or features_long["kill_zone"]))
+        qual_short = (score_short >= self.settings.min_score and htf_short["count"] >= self.settings.htf_agreement
+                      and (not self.settings.killzone_only or features_short["kill_zone"]))
+
+        # Post-update FVG/OB conf for CHoCH's extra gate (Pine 1205-1208).
+        fvg_bull_post = self._in_fvg(1, index) if self.settings.require_fvg else True
+        fvg_bear_post = self._in_fvg(-1, index) if self.settings.require_fvg else True
+        ob_bull_post = self._near_ob(1, index) if self.settings.require_ob else True
+        ob_bear_post = self._near_ob(-1, index) if self.settings.require_ob else True
+
+        # Directional cooldown and extra gates (Pine 1278-1282).
+        long_cd = (index - self.last_long_entry >= self.settings.cooldown_bars or
+                   (index - self.last_long_entry >= 5 and (expansion_up or expansion_down)))
+        short_cd = (index - self.last_short_entry >= self.settings.cooldown_bars or
+                    (index - self.last_short_entry >= 5 and (expansion_up or expansion_down)))
+        extra_long = (not self.settings.gate_all) or (long_cd and fvg_bull_post and ob_bull_post and ema_long_ok and rsi_long_ok)
+        extra_short = (not self.settings.gate_all) or (short_cd and fvg_bear_post and ob_bear_post and ema_short_ok and rsi_short_ok)
+
+        bull_choch = any(event.get("kind") == "CHoCH" and event.get("side") == "long"
+                         and event.get("structure") == "internal" for event in internal_events)
+        bear_choch = any(event.get("kind") == "CHoCH" and event.get("side") == "short"
+                         and event.get("structure") == "internal" for event in internal_events)
+
+        # Momentum signals always honor EMA/RSI (Pine 252-255); no FVG/OB/bias.
         if index >= 2:
             bull_momentum = bar.c > bar.o and self.bars[index - 1].c < self.bars[index - 1].o and self.bars[index - 2].c < self.bars[index - 2].o
             bear_momentum = bar.c < bar.o and self.bars[index - 1].c > self.bars[index - 1].o and self.bars[index - 2].c > self.bars[index - 2].o
-            if bull_momentum:
-                raw.append({"kind": "MOMENTUM", "side": "long", "signal_price": bar.l})
-            if bear_momentum:
-                raw.append({"kind": "MOMENTUM", "side": "short", "signal_price": bar.h})
-        recent = self.bars[max(0, index - 10):index]
-        expansion_up = bool(recent and bar.c > max(item.h for item in recent))
-        expansion_down = bool(recent and bar.c < min(item.l for item in recent))
-        shared_allowed = index - self.last_entry >= self.settings.cooldown_bars or (index - self.last_entry >= 5 and (expansion_up or expansion_down))
+        else:
+            bull_momentum = bear_momentum = False
+        mom_call_signal = bull_momentum and ema_long_ok and rsi_long_ok
+        mom_put_signal = bear_momentum and ema_short_ok and rsi_short_ok
+
+        # Firing booleans (Pine 1285-1289).
+        sweep_long_fire = sweep_long_raw and qual_long
+        sweep_short_fire = sweep_short_raw and qual_short
+        choch_long_fire = bull_choch and not sweep_long_fire and qual_long and extra_long
+        choch_short_fire = bear_choch and not sweep_short_fire and qual_short and extra_short
+        mom_call_fire = mom_call_signal and not sweep_long_fire and not bull_choch and (not self.settings.gate_all or (long_cd and qual_long))
+        mom_put_fire = mom_put_signal and not sweep_short_fire and not bear_choch and (not self.settings.gate_all or (short_cd and qual_short))
+
+        side_specs = {
+            "long": {"sweep_present": green_sweep, "sweep_fire": sweep_long_fire,
+                     "choch_present": bull_choch, "choch_fire": choch_long_fire,
+                     "mom_present": mom_call_signal, "mom_fire": mom_call_fire,
+                     "score": score_long, "parts": parts_long, "htf": htf_long,
+                     "features": features_long, "order_block": ob_long, "side_cd": long_cd},
+            "short": {"sweep_present": red_sweep, "sweep_fire": sweep_short_fire,
+                      "choch_present": bear_choch, "choch_fire": choch_short_fire,
+                      "mom_present": mom_put_signal, "mom_fire": mom_put_fire,
+                      "score": score_short, "parts": parts_short, "htf": htf_short,
+                      "features": features_short, "order_block": ob_short, "side_cd": short_cd},
+        }
+
         fired = []
-        # Pine's entry priority is sweep, then CHoCH, then momentum for each side.
+        had_candidate = False
         for side in ("long", "short"):
-            group = [item for item in raw if item["side"] == side]
-            if not group:
+            spec = side_specs[side]
+            # Select the engine that actually fired first; a raw sweep that did
+            # not qualify must not shadow a valid CHoCH or momentum (Pine 1285-1289).
+            if spec["sweep_fire"]:
+                kind, qualifies, cooldown_allowed = "SWEEP", True, shared_allowed
+            elif spec["choch_fire"]:
+                kind, qualifies, cooldown_allowed = "CHoCH", True, spec["side_cd"]
+            elif spec["mom_fire"]:
+                kind, qualifies, cooldown_allowed = "MOMENTUM", True, spec["side_cd"]
+            elif spec["sweep_present"]:
+                kind, qualifies, cooldown_allowed = "SWEEP", False, shared_allowed
+            elif spec["choch_present"]:
+                kind, qualifies, cooldown_allowed = "CHoCH", False, spec["side_cd"]
+            elif spec["mom_present"]:
+                kind, qualifies, cooldown_allowed = "MOMENTUM", False, spec["side_cd"]
+            else:
                 continue
-            group.sort(key=lambda item: {"SWEEP": 0, "CHoCH": 1, "MOMENTUM": 2}.get(item["kind"], 3))
-            score, parts, htf_evidence, features = self._score(side, any(item["kind"] == "SWEEP" for item in group), self.atr200[index], htf, index)
-            qualifying = (score >= self.settings.min_score and htf_evidence["count"] >= self.settings.htf_agreement
-                          and (not self.settings.killzone_only or features["kill_zone"]))
-            filter_ok = ((not self.settings.require_fvg or features["fvg_in_direction"])
-                         and (not self.settings.require_ob or features["order_block_in_direction"])
-                         and (not self.settings.require_choch or features["choch_confirmed"])
-                         and (not self.settings.require_smc_bias or self.internal["bias"] == (1 if side == "long" else -1))
-                         and (not self.settings.ema_filter or features["ema_trend"])
-                         and (not self.settings.rsi_filter or features["rsi_not_exhausted"]))
-            candidate = None
-            candidate_cooldown_allowed = False
-            for option in group:
-                if option["kind"] == "SWEEP":
-                    allowed = shared_allowed and qualifying and filter_ok
-                    cooldown_allowed = shared_allowed
-                else:
-                    side_last = self.last_long_entry if side == "long" else self.last_short_entry
-                    side_allowed = (index - side_last >= self.settings.cooldown_bars or
-                                    (index - side_last >= 5 and (expansion_up or expansion_down)))
-                    cooldown_allowed = side_allowed
-                    requires_gate = option["kind"] == "CHoCH" or self.settings.gate_all
-                    allowed = (not requires_gate or qualifying) and (not self.settings.gate_all or filter_ok)
-                    if self.settings.gate_all:
-                        allowed = allowed and side_allowed
-                    if option["kind"] == "MOMENTUM":
-                        allowed = allowed and not any(item["kind"] == "SWEEP" for item in group) and not any(
-                            event["kind"] == "CHoCH" and event["side"] == side for event in internal_events)
-                if allowed:
-                    candidate = option
-                    candidate_cooldown_allowed = cooldown_allowed
-                    break
-            if candidate is None:
-                candidate = group[0]
-                if candidate["kind"] == "SWEEP":
-                    candidate_cooldown_allowed = shared_allowed
-                else:
-                    side_last = self.last_long_entry if side == "long" else self.last_short_entry
-                    candidate_cooldown_allowed = (index - side_last >= self.settings.cooldown_bars or
-                                                  (index - side_last >= 5 and (expansion_up or expansion_down)))
-                allowed = False
-            signal = {"kind": candidate["kind"], "side": side, "level": candidate.get("level"),
-                      "signal_price": candidate["signal_price"], "signal_ms": bar.t, "signal_end": bar.end,
-                      "known_ms": bar.end, "score": score, "minimum_score": self.settings.min_score,
-                      "score_parts": parts, "htf_agreement": htf_evidence,
-                      "score_features": features,
-                      "qualifies": bool(allowed), "atr": atr, "cooldown_allowed": bool(candidate_cooldown_allowed),
+            had_candidate = True
+            long = side == "long"
+            if kind == "SWEEP":
+                sweep_item = next(item for item in sweeps if item["side"] == side)
+                level = sweep_item.get("level")
+                signal_price = sweep_item["signal_price"]
+            elif kind == "CHoCH":
+                level = None
+                signal_price = bar.l if long else bar.h
+            else:
+                level = None
+                signal_price = bar.l if long else bar.h
+            signal = {"kind": kind, "side": side, "level": level,
+                      "signal_price": signal_price, "signal_ms": bar.t, "signal_end": bar.end,
+                      "known_ms": bar.end, "score": spec["score"], "minimum_score": self.settings.min_score,
+                      "score_parts": spec["parts"], "htf_agreement": spec["htf"],
+                      "score_features": spec["features"], "order_block": spec["order_block"],
+                      "qualifies": bool(qualifies), "atr": atr, "cooldown_allowed": bool(cooldown_allowed),
                       "bullish_bias": self.internal["bias"] == 1, "bearish_bias": self.internal["bias"] == -1}
-            if allowed:
+            if qualifies and kind in {"SWEEP", "CHoCH"}:
                 signal["targets"] = self._targets(side, atr, index)
-                signal["stop"] = self._stop(side, candidate["signal_price"], candidate["signal_price"], atr, index)
-                self.last_entry = index
-                if side == "long":
-                    self.last_long_entry = index
-                else:
-                    self.last_short_entry = index
-                fired.append(signal)
+                signal["stop"] = self._stop(side, signal_price, signal_price, atr, index)
             self._last_candidates.append(signal)
             self.latest = signal
-        if not raw:
+            if qualifies:
+                if kind in {"SWEEP", "CHoCH"}:
+                    # Sweep/CHoCH update shared+directional timestamps.
+                    self.last_entry = index
+                    if side == "long":
+                        self.last_long_entry = index
+                    else:
+                        self.last_short_entry = index
+                elif self.settings.gate_all:
+                    # Momentum updates only the shared timestamp, and only with
+                    # the Filtered-mode gate enabled (Pine 1317-1334).
+                    self.last_entry = index
+                fired.append(signal)
+        if not had_candidate:
             self.latest = None
+
         for event in sweeps:
             self.events.append({**event, "known_ms": bar.end, "time_ms": bar.t, "strength": None,
                                 "structure": "sweep"})
-        # Retain current-bar events and the most recent prior signal for context.
+        for signal in fired:
+            if signal["kind"] == "MOMENTUM":
+                self.events.append({"kind": "MOMENTUM", "side": signal["side"], "level": None,
+                                    "signal_price": signal["signal_price"], "signal_ms": bar.t,
+                                    "time_ms": bar.t, "known_ms": bar.end, "strength": None,
+                                    "structure": "momentum"})
         self._last_fired = fired
+
+    def _alert_flags(self):
+        """Mirror the published Pine alert conditions for the latest completed candle."""
+        last_end = self.bars[-1].end
+        bar_events = [event for event in self.events if event.get("known_ms") == last_end]
+
+        def has(kind, structure, side):
+            return any(event.get("kind") == kind and event.get("structure") == structure
+                       and event.get("side") == side for event in bar_events)
+
+        flags = {
+            "Internal Bullish BOS": has("BOS", "internal", "long"),
+            "Internal Bullish CHoCH": has("CHoCH", "internal", "long"),
+            "Internal Bearish BOS": has("BOS", "internal", "short"),
+            "Internal Bearish CHoCH": has("CHoCH", "internal", "short"),
+            "Bullish BOS": has("BOS", "swing", "long"),
+            "Bullish CHoCH": has("CHoCH", "swing", "long"),
+            "Bearish BOS": has("BOS", "swing", "short"),
+            "Bearish CHoCH": has("CHoCH", "swing", "short"),
+            "Bullish Internal OB Breakout": self._bar_alerts["internal_bullish_ob"],
+            "Bearish Internal OB Breakout": self._bar_alerts["internal_bearish_ob"],
+            "Bullish FVG": self._bar_alerts["bullish_fvg"],
+            "Bearish FVG": self._bar_alerts["bearish_fvg"],
+            "Exit Long": self._exit_long,
+            "Exit Short": self._exit_short,
+        }
+        fired = self._last_fired
+        for title, kind, side in (("▲ CALL Entry — Sweep", "SWEEP", "long"),
+                                   ("▼ PUT Entry — Sweep", "SWEEP", "short"),
+                                   ("▲ CALL Entry — CHoCH", "CHoCH", "long"),
+                                   ("▼ PUT Entry — CHoCH", "CHoCH", "short"),
+                                   ("▲ Momentum CALL", "MOMENTUM", "long"),
+                                   ("▼ Momentum PUT", "MOMENTUM", "short")):
+            flags[title] = any(signal.get("kind") == kind and signal.get("side") == side for signal in fired)
+
+        if len(self.bars) >= 2:
+            previous_fast, previous_slow = self.ema_fast[-2], self.ema_slow[-2]
+            fast, slow = self.ema_fast[-1], self.ema_slow[-1]
+            flags["✦ Golden Cross"] = fast > slow and previous_fast <= previous_slow
+            flags["✦ Death Cross"] = fast < slow and previous_fast >= previous_slow
+        else:
+            flags["✦ Golden Cross"] = flags["✦ Death Cross"] = False
+
+        if len(self.bars) >= 2 and self.rsi[-1] is not None and self.rsi[-2] is not None:
+            flags["RSI Overbought"] = self.rsi[-1] >= 70 and self.rsi[-2] < 70
+            flags["RSI Oversold"] = self.rsi[-1] <= 30 and self.rsi[-2] > 30
+        else:
+            flags["RSI Overbought"] = flags["RSI Oversold"] = False
+
+        # Pine's full alignment requires all four dashboard timeframes; a partial
+        # derivation (for example 1H input cannot produce 15m) is never "full".
+        biases = list(self.htf_bias[-1].values())
+        flags["✦ Full Bullish Alignment"] = len(biases) == 4 and all(value == 1 for value in biases)
+        flags["✦ Full Bearish Alignment"] = len(biases) == 4 and all(value == -1 for value in biases)
+        return flags
 
     def snapshot(self):
         last = self.bars[-1]
@@ -601,6 +854,9 @@ class _PerkyEngine:
                    "note": "Perky SMC confluence score, not a probability of profit."}
         return {**strategy, "source": "pine_smc", "perky": strategy,
                 "liquidity": liquidity, "zones": zones,
+                "alerts": self._alert_flags(),
+                "unported_alerts": ["Equal Highs", "Equal Lows", "Bullish Swing OB Breakout",
+                                    "Bearish Swing OB Breakout"],
                 "quality": quality, "structure_quality": quality}
 
 
@@ -611,7 +867,7 @@ def copy_signal(signal):
             for key, value in signal.items()}
 
 
-def run_perky_strategy(candles, now=None, settings=None):
+def run_perky_strategy(candles, now=None, settings=None, context_feeds=None):
     bars = _bars(candles)
     if now is not None:
         if type(now) is not int or now < 0:
@@ -619,7 +875,7 @@ def run_perky_strategy(candles, now=None, settings=None):
         bars = [bar for bar in bars if bar.end < now]
         if not bars:
             raise DataError("Waiting for a completed Perky SMC candle")
-    engine = _PerkyEngine(bars, settings_from_rules(settings))
+    engine = _PerkyEngine(bars, settings_from_rules(settings), context_feeds=context_feeds)
     for index in range(len(bars)):
         engine.feed(index)
     return engine.snapshot()

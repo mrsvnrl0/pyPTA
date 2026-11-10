@@ -8,8 +8,32 @@ from .core import DataError, H4, M5, exit_distance_pct, finite, passed, safe_err
 from .neural import NeuralModel
 from .neural_input_contract import (PARENTE_BINANCE_USDT, input_cache_identity,
                                     normalise_input_source)
-from .neural_ledger import close_trade, open_combined_trade, _account_fx
+from .neural_ledger import close_trade, open_combined_trade, _account_fx, effective_exit_mode
 from .take_profit_alerts import fresh_quote
+
+
+def _fresh_choch_exit(pine, trade, now, configured_interval):
+    """A newly chosen manual CHoCH exit needs a completed, current post-entry bar."""
+    if pine.get("status") != "ready":
+        return False
+    interval = pine.get("interval_ms")
+    last_closed = pine.get("last_closed_ms")
+    asof = pine.get("asof_ms")
+    if type(configured_interval) is not int or configured_interval <= 0:
+        return False
+    if interval != configured_interval:
+        return False
+    if type(last_closed) is not int or type(asof) is not int:
+        return False
+    if asof != last_closed:
+        return False
+    if (last_closed + 1) % configured_interval:
+        return False
+    if last_closed != (now // configured_interval) * configured_interval - 1:
+        return False
+    if not last_closed > trade["opened_ms"]:
+        return False
+    return True
 
 
 class NeuralEngine:
@@ -209,6 +233,7 @@ class NeuralEngine:
         for plan in choices:
             try:
                 if (plan.get("source") != "pine_smc" or plan.get("side") != "long"
+                        or plan.get("signal_kind") == "MOMENTUM"
                         or not isinstance(plan.get("id", plan.get("key")), str)
                         or not plan.get("id", plan.get("key"))
                         or type(plan.get("signal_end")) is not int
@@ -240,10 +265,14 @@ class NeuralEngine:
         quote = fresh_quote(quote, now) if "clock" not in errors else None
         display_quote = dict(quote) if quote else None
         if display_quote is not None:
+            # Providers stamp a `last` field, but the runtime normalises quotes with
+            # fresh_quote before this method runs, which keeps only bid/ask. Preserve a
+            # real last trade when it survives, otherwise expose the executable mid.
+            raw_last = observed_quote.get("last") if isinstance(observed_quote, dict) else None
             try:
-                display_quote["last"] = finite(observed_quote["last"], "last trade", 1e-15)
+                display_quote["last"] = finite(raw_last, "last trade", 1e-15)
             except (DataError, KeyError, TypeError):
-                pass
+                display_quote["last"] = (display_quote["bid"] + display_quote["ask"]) / 2
         row = {"name": name, "symbol": self.assets[name]["symbol"], "asof_ms": now,
                "quote": display_quote, "errors": errors,
                "neural": {"status": "WAITING", "signal": None}}
@@ -265,6 +294,8 @@ class NeuralEngine:
         row["neural"]["error"] = problem
         if reading.get("latest_4h_ms") is not None:
             row["latest_4h_ms"] = reading["latest_4h_ms"]
+        exit_mode = getattr(self.rules, "paper_exit_mode", "stop_tp3_parente")
+        configured_smc_interval = getattr(self.rules, "smc_setup_minutes", 30) * 60000
 
         def update(document):
             execution_now, execution_quote = now, quote
@@ -292,8 +323,9 @@ class NeuralEngine:
             for trade in record["trades"]:
                 if trade["status"] != "active":
                     continue
+                mode = effective_exit_mode(trade, exit_mode)
                 stop, target = trade.get("stop"), trade.get("target")
-                if stop is not None or target is not None:
+                if mode != "parente_only" and (stop is not None or target is not None):
                     if not valid_low or not historical_clock_ok:
                         trade["tracking_gap"] = True
                     if historical_clock_ok:
@@ -321,6 +353,20 @@ class NeuralEngine:
                             close_trade(document, trade, execution_quote["bid"], execution_now, "stop", fx=execution_fx)
                         elif target is not None and execution_quote["bid"] >= target:
                             close_trade(document, trade, execution_quote["bid"], execution_now, "target", fx=execution_fx)
+            pine = (smc_market or {}).get("pine_structure") or {}
+            if (pine.get("alerts") or {}).get("Exit Long"):
+                exited = False
+                for trade in record["trades"]:
+                    if trade["status"] != "active" or not execution_quote:
+                        continue
+                    if effective_exit_mode(trade, exit_mode) != "choch_bos":
+                        continue
+                    if (trade.get("manual_order") or {}).get("exit_mode") == "choch_bos" and not _fresh_choch_exit(pine, trade, execution_now, configured_smc_interval):
+                        continue
+                    close_trade(document, trade, execution_quote["bid"], execution_now, "choch_bos", fx=execution_fx)
+                    exited = True
+                if exited:
+                    record["last_result"] = "Exited on SMC CHoCH/BOS reversal"
             current = (not problem and signal is not None and "clock" not in errors
                        and signal.get("signal_end") == (execution_now//H4)*H4-1
                        and reading.get("expires_ms", 0) > execution_now)
@@ -342,6 +388,7 @@ class NeuralEngine:
             if label == "SELL":
                 actionable = [t for t in record["trades"] if t["status"] == "active"
                               and t.get("model_id") == signal["model_id"]
+                              and effective_exit_mode(t, exit_mode) != "choch_bos"
                               and (end > t["exit_after_signal_end"] if t.get("entry_origin") == "manual"
                                    else end > t["signal_end"])]
                 if actionable and execution_quote and execution_quote["asof_ms"] > end:

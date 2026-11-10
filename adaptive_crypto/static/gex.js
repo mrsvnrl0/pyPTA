@@ -41,7 +41,7 @@ document.querySelectorAll('.gex').forEach(panel => {
     for (let i = 0; i <= 4; i++) {
       const price = low+(high-low)*i/4;
       add(svg, 'line', {x1:104, x2:402, y1:y(price), y2:y(price), stroke:'#303947'});
-      add(svg, 'text', {x:96, y:y(price)+5, fill:'#99a5b5', 'text-anchor':'end', 'font-size':16}, money(price));
+      add(svg, 'text', {x:96, y:y(price)+5, fill:'#99a5b5', 'text-anchor':'end', 'font-size':14}, money(price));
     }
     (data.zones || []).forEach(zone => {
       const color = zone.side === 'long' ? '#63d7a1' : '#fa8585';
@@ -86,10 +86,10 @@ document.querySelectorAll('.gex').forEach(panel => {
       add(svg, 'line', {x1:104, x2:402, y1:actualY, y2:actualY, stroke:level.color,
         'stroke-width':1.5, 'stroke-dasharray':level.label === 'Gamma flip' ? '6 5' : 'none'});
       add(svg, 'path', {d:'M402 '+actualY+' L426 '+labelY+' L435 '+labelY, fill:'none', stroke:level.color});
-      add(svg, 'text', {x:442, y:labelY-4, fill:level.color, 'font-size':20}, level.label);
-      add(svg, 'text', {x:442, y:labelY+17, fill:level.color, 'font-size':18}, money(level.price));
+      add(svg, 'text', {x:442, y:labelY-4, fill:level.color, 'font-size':16}, level.label);
+      add(svg, 'text', {x:442, y:labelY+16, fill:level.color, 'font-size':14}, money(level.price));
     });
-    add(svg, 'text', {x:104, y:327, fill:'#99a5b5', 'font-size':16}, '← Negative GEX   |   Positive GEX →');
+    add(svg, 'text', {x:104, y:327, fill:'#99a5b5', 'font-size':14}, '← Negative GEX   |   Positive GEX →');
   }
   function drawCurve(data) {
     const svg = find('.gex-curve'); svg.replaceChildren();

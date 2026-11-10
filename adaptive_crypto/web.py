@@ -7,7 +7,7 @@ import secrets
 import time
 import uuid
 from flask import Flask, jsonify, render_template, request, session, redirect, url_for, g
-from .core import H4, DataError, Rules, finite, utc, safe_error
+from .core import H4, DataError, finite, utc, safe_error
 from .market_data import LiveCharts
 from .gex import DeribitGEX, map_smc
 from .administration import apply_settings, purge_database
