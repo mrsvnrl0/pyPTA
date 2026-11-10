@@ -88,6 +88,13 @@ class DashboardMarketData:
                     result[raw_pair] = quote
             return result
 
+    def reset_candle_cache(self):
+        with self.lock:
+            for provider in (self.deribit, self.binance):
+                reset = getattr(provider, "reset_candle_cache", None)
+                if callable(reset):
+                    reset()
+
     def close(self):
         with self.lock:
             self.deribit.close()

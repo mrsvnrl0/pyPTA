@@ -138,3 +138,7 @@ class BinanceParenteFeed:
                           "latest_open_ms": cached[-1].t, "latest_close_ms": cached[-1].end,
                           "candle_count": len(cached)}
             return list(cached), copy.deepcopy(provenance)
+
+    def reset_candle_cache(self):
+        with self._lock:
+            self._cache.clear()

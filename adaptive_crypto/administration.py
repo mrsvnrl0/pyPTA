@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 
-from .core import DataError, Rules, load_settings
+from .core import DataError, load_settings
 from .backups import backup_runtime
 from .gex import DeribitGEX
 from .persistence import SQLiteDocument
@@ -125,28 +125,54 @@ def apply_settings(runtime, generation):
         return _apply_neural(runtime, assets, replace(rules, strategy_model="neural_network"), refresh)
 
 
+def _reset_candle_cache(provider):
+    reset = getattr(provider, "reset_candle_cache", None)
+    if callable(reset):
+        reset()
+
+
+def _clear_purge_caches(runtime):
+    """Clear candle and prediction caches without touching catalogs, sessions or models."""
+    providers = []
+    for candidate in (runtime.provider, getattr(runtime, "neural_feature_provider", None)):
+        if candidate is not None and all(candidate is not existing for existing in providers):
+            providers.append(candidate)
+    for candidate in providers:
+        _reset_candle_cache(candidate)
+    engine = getattr(runtime, "engine", None)
+    if engine is not None:
+        engine.cache = {}
+    runtime.structure_baselined = set()
+
+
 def purge_database(runtime, generation):
     with runtime.activity_gate.maintenance(), runtime.lock, runtime.store.lock, runtime.positions.lock:
         _check(runtime, generation)
         documents, contexts = _documents(runtime)
+        previous_contexts = copy.deepcopy(contexts)
+        paused = runtime.paused
         proposed = {}
         for name in documents:
-            context = contexts[name]
             if name == "positions":
                 proposed[name], _ = prepare_positions(None, runtime.rules.market_mode)
             elif name == "neural":
                 from .neural_ledger import prepare_neural
-                proposed[name], _ = prepare_neural(None, context["assets"], Rules(**context["rules"]))
+                proposed[name], _ = prepare_neural(None, runtime.assets, runtime.rules)
             else:
                 raise DataError(f"Cannot purge unknown database section: {name}")
         from .neural_ledger import validate as validate_neural
         validate_neural(proposed["neural"])
         validate_positions(proposed["positions"])
-        proposed["neural"]["monitoring_paused"] = True
-        backup = _backup(runtime, "purge", documents, contexts)
+        if paused:
+            proposed["neural"]["monitoring_paused"] = True
+        contexts["neural"] = {"assets": runtime.assets, "rules": asdict(runtime.rules)}
+        contexts["positions"] = {"market_mode": runtime.rules.market_mode}
+        backup = _backup(runtime, "purge", documents, previous_contexts)
         _save(runtime, proposed, contexts, backup)
-        runtime.paused = True
-        return _finish(runtime, "Database cleared. Monitoring is paused. Apply settings to resume.", backup)
+        _clear_purge_caches(runtime)
+        message = ("Positions, paper history and cached candle data cleared. Settings preserved; "
+                   "the dashboard refreshes with the current configuration.")
+        return _finish(runtime, message, backup)
 
 
 def _apply_neural(runtime, assets, rules, refresh):

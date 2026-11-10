@@ -46,12 +46,17 @@ class CurrentWorkflowTests(unittest.TestCase):
         self.assertEqual(saved['id'],p['id']);self.assertEqual(saved['stop_price'],95)
         self.assertIs(self.rt.position_neural.shared_engine,self.rt.engine)
         self.assertIs(self.rt.paper_neural.shared_engine,self.rt.engine)
-    def test_purge_pauses_and_apply_resumes_only_current_namespaces(self):
-        self.add_position();purge_database(self.rt,self.rt.generation)
-        self.assertTrue(self.rt.paused);self.assertEqual(self.rt.positions.snapshot()['positions'],[])
+    def test_purge_clears_positions_without_forced_pause(self):
+        self.add_position()
+        self.rt.engine.cache[("BTC","model","source",1)]={"label":"BUY"}
+        self.rt.structure_baselined.add("BTC")
+        purge_database(self.rt,self.rt.generation)
+        self.assertFalse(self.rt.paused)
+        self.assertEqual(self.rt.positions.snapshot()['positions'],[])
         self.assertEqual(set(self.rt.store._backend.database.documents()),{'neural','positions'})
-        apply_settings(self.rt,self.rt.generation);self.assertFalse(self.rt.paused)
         self.assertEqual(self.rt.store.snapshot()['cash'],1000)
+        self.assertEqual(self.rt.engine.cache,{})
+        self.assertEqual(self.rt.structure_baselined,set())
     def test_current_backup_restore_replaces_and_restores_shared_engine(self):
         p=self.add_position()
         create_backup(self.base,settings=self.settings,database=self.rt.store._backend.database)

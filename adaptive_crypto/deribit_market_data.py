@@ -217,6 +217,10 @@ class DeribitMarketData:
             self.cache[key] = bars
             return list(bars)
 
+    def reset_candle_cache(self):
+        with self.lock:
+            self.cache.clear()
+
     chart_candles = candles
 
     def quotes(self, pairs):

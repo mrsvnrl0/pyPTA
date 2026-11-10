@@ -178,6 +178,10 @@ class BinanceSpotMarketData:
             self._cache[key] = bars
             return list(bars)
 
+    def reset_candle_cache(self):
+        with self.lock:
+            self._cache.clear()
+
     chart_candles = candles
 
     def quotes(self, pairs):
