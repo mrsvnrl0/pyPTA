@@ -41,7 +41,7 @@ Copy-Item adaptive_crypto_settings.example.json adaptive_crypto_settings.json
 .\.venv\Scripts\python.exe -B adaptive_crypto_dashboard.py --host 127.0.0.1 --port 5000
 ```
 
-This clean installation starts with fresh settings and current-format databases. Earlier strategy settings and databases are not imported. Open `http://127.0.0.1:5000`; save Settings and apply them to activate changes. A process restart reloads edited Python code. The dashboard restart control reloads settings and monitoring within the already running process.
+This clean installation starts with fresh settings and current-format databases. Earlier strategy settings and databases are not imported. Open `http://127.0.0.1:5000`; save Settings and apply them to activate changes. A full process restart reloads edited Python code. The dashboard restart control reuses the already running OS process (the PID does not change) and reloads settings, state and monitoring workers; it never launches another process. On Windows, the virtualenv launcher normally shows a pair of Python processes, the `.venv` redirector and the base runtime, which is not a second dashboard instance.
 
 On Ubuntu, create a virtual environment, install `requirements-neural.txt`, and use its Python interpreter with the same dashboard command. Use `/opt/pyPTA` as the service working directory and preserve its deployment credential key and HTTPS configuration. `--once` performs one public-data scan without AI or Telegram delivery.
 

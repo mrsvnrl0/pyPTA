@@ -12,8 +12,20 @@ from .state_paths import open_stores
 from .notifications import worker
 from .runtime import DashboardRuntime
 from .web import create_app
+from werkzeug.serving import WSGIRequestHandler, make_server
 
 BASE = Path(__file__).resolve().parent.parent
+
+# Accepted sockets that never complete a request are common browser
+# preconnections. Without a timeout the request thread blocks in readline()
+# forever, so server.server_close() can never join it and a web restart hangs.
+IDLE_SOCKET_TIMEOUT = 2.0
+
+
+class DashboardRequestHandler(WSGIRequestHandler):
+    """Drop idle preconnections quickly so non-daemon request threads drain."""
+
+    timeout = IDLE_SOCKET_TIMEOUT
 
 
 def main():
@@ -63,8 +75,7 @@ def _run(args, assets, rules, refresh, store, holdings):
             # the listener. Worker joins and store closure happen below.
             threading.Timer(0.5, server.shutdown).start()
         app = create_app(runtime, restart_callback=request_restart)
-        from werkzeug.serving import make_server
-        server = make_server(args.host, args.port, app, threaded=True)
+        server = make_server(args.host, args.port, app, threaded=True, request_handler=DashboardRequestHandler)
         server.daemon_threads = False
         print(f"Signal dashboard: http://{args.host}:{args.port} · paper tracker only", flush=True)
         server.serve_forever()
@@ -73,12 +84,15 @@ def _run(args, assets, rules, refresh, store, holdings):
             runtime.stop.set()
             runtime.wake.set()
             runtime.market_brief.wake.set()
+        if server:
+            # Drain accepted request threads (including timed-out idle
+            # preconnections) after signalling workers but before joining them
+            # and closing providers and stores.
+            server.server_close()
         for thread in threads:
             thread.join()
         if runtime and hasattr(runtime.provider, "close"):
             runtime.provider.close()
         if runtime and getattr(runtime, "neural_feature_provider", None) is not None:
             runtime.neural_feature_provider.close()
-        if server:
-            server.server_close()
     return restarting.is_set()

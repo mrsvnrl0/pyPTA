@@ -82,18 +82,27 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" 
 $listeners = @(Get-DashboardListeners)
 $listenerIds = @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)
 $stopProcesses = [Collections.Generic.List[object]]::new()
+# Identify every project dashboard process by its verified command line and venv
+# ancestry, not just by the port listener. A dashboard that hangs before binding
+# the port still holds the state lock and must be stopped before a fresh start.
+foreach ($candidate in @($processTable.Values)) {
+    if (Test-ProjectDashboard $candidate $processTable) {
+        if (-not ($stopProcesses | Where-Object ProcessId -eq $candidate.ProcessId)) {
+            $stopProcesses.Add($candidate)
+        }
+    }
+}
+
+# The port must belong to a verified project dashboard if it belongs to anything.
 foreach ($listenerId in $listenerIds) {
-    $listenerProcess = $processTable[[int]$listenerId]
-    if (-not (Test-ProjectDashboard $listenerProcess $processTable)) {
+    if ($listenerId -notin @($stopProcesses.ProcessId)) {
         throw "Port $Port belongs to process $listenerId, which cannot be verified as this project's dashboard. Nothing was stopped."
     }
-    if ($listenerProcess.CommandLine -match '(?i)(?:^|\s)"?--(?:state|settings)(?:=|"|\s|$)') {
+}
+
+foreach ($candidate in $stopProcesses) {
+    if ($candidate.CommandLine -match '(?i)(?:^|\s)"?--(?:state|settings)(?:=|"|\s|$)') {
         throw 'This dashboard uses custom settings or state paths. Restart it with its original command so those paths are preserved. Nothing was stopped.'
-    }
-    $stopProcesses.Add($listenerProcess)
-    $parent = $processTable[[int]$listenerProcess.ParentProcessId]
-    if ($parent -and $parent.ExecutablePath -ieq $venvPython -and (Test-ProjectDashboard $parent $processTable)) {
-        if (-not ($stopProcesses | Where-Object ProcessId -eq $parent.ProcessId)) { $stopProcesses.Add($parent) }
     }
 }
 $previousStatus = if ($listenerIds.Count) { Get-DashboardStatus } else { $null }
