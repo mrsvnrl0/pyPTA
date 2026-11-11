@@ -83,7 +83,9 @@ def build_feed_status(runtime, now_ms=None):
                 row["last_attempt_ms"] = observed
                 row["last_success_ms"] = (row["asof_ms"] if key == "market" else observed) if not row["error"] else None
         feeds = []
-        for key in ("market", "nn", "smc"):
+        crypto = cfg.get("asset_class", "crypto") == "crypto"
+        # Parente and Deribit GEX are cryptocurrency inputs; other classes have no such feed.
+        for key in ("market", "nn", "smc") if crypto else ("market", "smc"):
             row = copy.deepcopy(current[key])
             until = row.get("valid_until_ms")
             status = "unknown" if row.get("last_attempt_ms") is None else "unavailable" if row.get("error") else "ready"
@@ -92,7 +94,8 @@ def build_feed_status(runtime, now_ms=None):
             row.update(key=key, status=status, next_eligible_ms=None,
                        next_check=f"Next scanner cycle ({refresh:g}s configured); no fixed retry time recorded")
             feeds.append(row)
-        feeds.append({"key": "gex", "label": "Deribit options GEX", **gex_rows[name]})
+        if crypto:
+            feeds.append({"key": "gex", "label": "Deribit options GEX", **gex_rows[name]})
         rows.append({"name": name, "symbol": cfg["symbol"], "feeds": feeds})
     return {"generated_ms": now, "last_scan_ms": updated, "scan_error": error,
             "paper_paused": paused, "assets": rows}

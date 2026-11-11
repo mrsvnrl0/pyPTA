@@ -33,7 +33,7 @@ def read_editor(runtime):
     raw = path.read_bytes() if path.exists() else b"{}"
     saved = json.loads(raw.decode("utf-8-sig"))
     load_settings(path)
-    document = {"assets": [dict(enabled=True, price_decimals=3) | entry
+    document = {"assets": [dict(enabled=True, price_decimals=3, asset_class="crypto") | entry
                            for entry in saved.get("assets", DEFAULT_ASSETS)],
                 "refresh_seconds": saved.get("refresh_seconds", 15),
                 "strategy": asdict(replace(Rules(**saved.get("strategy", {})), strategy_model="neural_network"))}
@@ -42,7 +42,7 @@ def read_editor(runtime):
 
 def field_groups(document):
     """Expose controls used by the Perky SMC and Parente paper workflow."""
-    groups = {name: [] for name in ("Market data", "Paper account and risk", "Parente paper controls", "Perky SMC strategy", "SMC target reachability")}
+    groups = {name: [] for name in ("Market data", "Paper account and risk", "Parente paper controls", "Perky SMC strategy", "SMC target reachability", "FOREX and stock paper costs")}
     defaults = asdict(Rules())
     general = {"fee_rate", "slippage_rate", "paper_equity", "paper_floor",
                "risk_per_trade", "max_total_risk", "max_allocation", "minimum_notional", "max_spread_bps"}
@@ -56,6 +56,8 @@ def field_groups(document):
             group = "Paper account and risk"
         elif key in neural:
             group = "Parente paper controls"
+        elif key.startswith(("forex_", "stock_")):
+            group = "FOREX and stock paper costs"
         elif key.startswith("smc_reach"):
             group = "SMC target reachability"
         elif key.startswith("perky_") or key in structure:
@@ -120,6 +122,12 @@ def field_groups(document):
                  "smc_reach_require_cycle": "Require confirmed liquidity-cycle evidence",
                  "nn_limitations": "Apply paper account limits",
                  "nn_stop_loss": "Manual paper fallback stop fraction",
+                 "forex_fee_rate": "FOREX fee per side (fraction)",
+                 "forex_slippage_rate": "FOREX slippage per fill (fraction)",
+                 "forex_min_exit_distance_pct": "FOREX minimum SMC final-exit distance (%)",
+                 "stock_fee_rate": "Stock fee per side (fraction)",
+                 "stock_slippage_rate": "Stock slippage per fill (fraction)",
+                 "stock_min_exit_distance_pct": "Stock minimum SMC final-exit distance (%)",
                  "paper_exit_mode": "Paper exit strategy"}.get(key, label)
         kind = type(defaults[key])
         groups[group].append({"key": key, "label": label,
@@ -136,7 +144,7 @@ def validate_document(document, directory):
     names, pairs = set(), set()
     from .core import normalise_pair
     for entry in document["assets"]:
-        if not isinstance(entry, dict) or set(entry) != {"name", "symbol", "enabled", "price_decimals"}:
+        if not isinstance(entry, dict) or set(entry) - {"asset_class"} != {"name", "symbol", "enabled", "price_decimals"}:
             raise DataError("Each currency pair needs name, symbol, enabled and price_decimals.")
         if not isinstance(entry["name"], str) or not isinstance(entry["symbol"], str):
             raise DataError("Asset names and currency pairs must be text.")
@@ -146,7 +154,9 @@ def validate_document(document, directory):
         if name != pair.split("/")[0]:
             raise DataError(f"{pair}: asset name must match the pair base asset.")
         from .core import validate_feed_pair
+        from .asset_class import validate_asset_class
         validate_feed_pair(pair)
+        validate_asset_class(entry.get("asset_class"))
         if type(entry["enabled"]) is not bool or type(entry["price_decimals"]) is not int or not 0 <= entry["price_decimals"] <= 10:
             raise DataError("Choose Enabled or Disabled and a whole number of price decimals from 0 to 10.")
         names.add(name)
@@ -163,7 +173,10 @@ def validate_provider_pairs(provider, assets, rules):
     validator = getattr(provider, "validate_pair", None)
     if callable(validator):
         for cfg in assets.values():
-            validator(cfg["symbol"], preference=rules.market_data_source)
+            if cfg.get("asset_class", "crypto") != "crypto":
+                validator(cfg["symbol"], preference=rules.market_data_source, asset_class=cfg["asset_class"])
+            else:
+                validator(cfg["symbol"], preference=rules.market_data_source)
 
 
 def save_editor(runtime, document, revision):

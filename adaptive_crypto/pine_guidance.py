@@ -2,6 +2,7 @@
 import copy
 import hashlib
 
+from . import market_calendar
 from .core import DataError, check, exit_distance_pct, finite, validate_candles
 from .take_profit_alerts import fresh_quote
 from .gex_currency import profile_for_market, require_market_currency
@@ -25,7 +26,7 @@ def _completed_structure(structure, now):
     if interval <= 0:
         raise DataError("Invalid SMC interval")
     end = _stamp(structure.get("last_closed_ms"), "SMC completed candle")
-    if end != now // interval * interval - 1:
+    if end != market_calendar.latest_close(now, interval):
         raise DataError("Waiting for the latest completed Perky SMC candle")
     if structure.get("last_bar_ms") != end - interval + 1:
         raise DataError("Perky SMC candle timestamps disagree")

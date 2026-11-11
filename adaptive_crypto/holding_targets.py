@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from math import isclose
 
+from . import market_calendar
 from .core import DataError, finite, validate_candles
 from .gex_targets import select_target, validate_selection, rules_for_target
 from .take_profit_alerts import cancel_near_alert, fresh_quote, near_take_profit
@@ -50,7 +51,7 @@ def monitor_holding_targets(document, asset, symbol, high, low, quote, rules, no
             bars = validate_candles(candles, interval, now, 1, fresh=False) if not clock_error else []
         except (ValueError, TypeError):
             bars = []
-        current = bool(bars) and bars[-1].t == (now//interval-1)*interval
+        current = bool(bars) and bars[-1].t == market_calendar.latest_start(now, interval)
         validated.append((bars, current))
     (high, current_high), (low, current_low) = validated
     if (gex_context or {}).get("source") == "pine_smc":

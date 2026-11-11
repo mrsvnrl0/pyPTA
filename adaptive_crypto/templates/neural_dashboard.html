@@ -44,7 +44,7 @@
 <p class="muted" data-neural-expires="{{ nn.signal.signal_end+14400001 }}">Current Parente decision remains valid until the next completed 4H close, while its input feed remains available.</p>
 {% if nn.signal.get('features') %}<details data-panel="{{ name }}:neural-features"><summary>{{ nn.signal.features|length }} input measurements{% if nn_model.get('lookback') %} · {{ nn_model.lookback }}-row lookback{% endif %}</summary><dl>{% for label, value in nn.signal.features.items() %}<dt>{{ label }}</dt><dd>{{ measure(value) }}</dd>{% endfor %}</dl><p class="muted">Model {{ nn.signal.model_id[:16] }}</p></details>{% endif %}{% endif %}
 {% if nn.result %}<p>{{ nn.result }}</p>{% endif %}
-{% with gex_view='nn' %}{% include 'gex.html' %}{% endwith %}
+{% if cfg.get('asset_class','crypto') == 'crypto' %}{% with gex_view='nn' %}{% include 'gex.html' %}{% endwith %}{% endif %}
 </article>{% endfor %}</div>
 {% include 'live_paper.html' %}
 <p class="footer">{{ s.engine }} · Paper observations only; no exchange orders. <a href="/api/state">Timestamped JSON measurements</a></p>

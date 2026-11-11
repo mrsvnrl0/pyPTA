@@ -5,6 +5,7 @@ import copy
 import threading
 import time
 
+from . import market_calendar
 from .core import H4, Candle, DataError, finite, safe_error
 
 
@@ -27,8 +28,10 @@ class LiveCharts:
         with self._provider_lock:
             now = int(self.provider.now())
             bars = self.provider.chart_candles(symbol, self.interval, now)
-        if not bars or bars[-1].t != (now // self.interval - 1) * self.interval:
-            raise DataError("Latest completed Deribit chart candle is missing")
+        clock = getattr(self.provider, "clock", None)
+        with market_calendar.use_clock(clock(symbol) if callable(clock) else None):
+            if not bars or bars[-1].t != market_calendar.latest_start(now, self.interval):
+                raise DataError("Latest completed chart candle is missing")
         source = None
         metadata = getattr(self.provider, "source_metadata", None)
         if callable(metadata):

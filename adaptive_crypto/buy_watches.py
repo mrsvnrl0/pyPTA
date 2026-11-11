@@ -6,6 +6,7 @@ import re
 import uuid
 from math import isclose
 
+from . import market_calendar
 from .core import DataError, finite, normalise_pair, utc, validate_candles
 from .storage import queue_event
 from .gex_targets import select_target, validate_selection, validate_target_mode, rules_for_target
@@ -161,7 +162,7 @@ def monitor_buy_watches(document, asset, symbol, high, low, quote, rules, now, c
             bars = validate_candles(bars, interval, now, 1, fresh=False) if not clock_error else []
         except (ValueError, TypeError):
             bars = []
-        validated.append(bars if bars and bars[-1].t == (now//interval-1)*interval else [])
+        validated.append(bars if bars and bars[-1].t == market_calendar.latest_start(now, interval) else [])
     high, low = validated
     pine = (gex_context or {}).get("source") == "pine_smc"
     structure = (gex_context or {}).get("pine_structure") or {}

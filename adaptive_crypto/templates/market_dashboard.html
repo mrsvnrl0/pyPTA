@@ -15,7 +15,7 @@
 {% include 'pine_quality.html' %}
 <p><a href="{{ url_for('pine_chart_page') }}">Open SMC Engine chart</a> · NN decisions and paper positions are on <a href="{{ url_for('paper_page') }}">Paper Trading</a>.</p>
 {% if row.get('error') %}<p class="wait">{{ row.error }}</p>{% endif %}
-{% with gex_view='market' %}{% include 'gex.html' %}{% endwith %}
+{% if cfg.get('asset_class','crypto') == 'crypto' %}{% with gex_view='market' %}{% include 'gex.html' %}{% endwith %}{% endif %}
 {% for key,label in [('smc_long','Bullish SMC qualification'),('smc_short','Bearish SMC qualification')] %}{% set strategy=row.get(key) %}
 <section class="strategy"><h3>{{ label }}</h3><small>Measurements from {{ time(row.get("asof_ms")) }}</small><p class="status">{{ strategy.status if strategy else 'WAITING FOR SCAN' }}</p>
 {% if strategy %}<details data-panel="{{ name }}:market:{{ key }}"><summary>Qualification measurements ({{ strategy.checks|length }})</summary><ul class="checks">{% for c in strategy.checks %}<li><div class="check-title"><span class="condition-box {{ c.status }}" aria-hidden="true">{{ '✓' if c.status=='pass' else '−' if c.status=='context' else '' }}</span><span class="pill {{ c.status }}">{{ c.status }}</span><span>{{ c.label }}</span></div>

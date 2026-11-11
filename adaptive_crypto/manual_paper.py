@@ -19,6 +19,10 @@ def create_manual_paper(runtime, asset, **options):
     if asset not in runtime.assets:
         raise DataError("Choose an enabled paper asset")
     symbol = runtime.assets[asset]["symbol"]
+    from .asset_class import NOT_APPLICABLE_NN, uses_nn
+    if not uses_nn(runtime.assets[asset]):
+        # Manual paper entries record a Parente decision; none exists outside crypto.
+        raise DataError(NOT_APPLICABLE_NN)
     if order["source_position_id"]:
         source = next((p for p in runtime.positions.snapshot()["positions"]
                        if p["id"] == order["source_position_id"]), None)

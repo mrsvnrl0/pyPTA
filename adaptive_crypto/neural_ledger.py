@@ -69,12 +69,13 @@ def validate(document):
                     raise DataError("Invalid neural trade identity")
                 ids.add(t["id"])
                 origin = t["entry_origin"]
-                if origin not in {"manual", "smc_parente"}:
+                if origin not in {"manual", "smc_parente", "smc_only"}:
                     raise DataError("Invalid neural entry origin")
                 manual = origin == "manual"
-                combined = origin == "smc_parente"
+                smc_only = origin == "smc_only"
+                combined = origin == "smc_parente" or smc_only
                 interval = t.get("decision_interval_ms", H4)
-                if type(interval) is not int or interval != H4:
+                if type(interval) is not int or (interval <= 0 if smc_only else interval != H4):
                     raise DataError("Neural entries require completed 4H candles")
                 limited = t.get("limitations_enabled", True)
                 if type(limited) is not bool:
@@ -134,6 +135,14 @@ def validate(document):
                             raise DataError("Invalid manual paper entry price provenance")
                     elif t.get("entry_price_source", "live_ask") != "live_ask":
                         raise DataError("Manual paper price source has no requested price")
+                elif smc_only:
+                    # Perky SMC alone decided this entry: no model, no Parente exit.
+                    if any(key in t for key in ("manual_order", "entry_reading", "exit_after_signal_end", "exit_decision")):
+                        raise DataError("SMC-only entry contains neural provenance")
+                    if (type(t["signal_end"]) is not int or not 0 <= t["signal_end"] < t["opened_ms"]
+                            or t["label"] != "SMC" or t["probabilities"] != {} or t["model_id"] is not None):
+                        raise DataError("Invalid SMC-only entry provenance")
+                    prediction = None
                 else:
                     if any(key in t for key in ("manual_order", "entry_reading", "exit_after_signal_end")):
                         raise DataError("Automatic neural entry contains manual provenance")
@@ -143,7 +152,8 @@ def validate(document):
                     if t["label"] != "BUY":
                         raise DataError("Invalid recorded neural prediction")
                     prediction = t
-                if (interval != H4 or not isinstance(prediction["model_id"], str) or not prediction["model_id"]
+                if prediction is not None and (
+                        interval != H4 or not isinstance(prediction["model_id"], str) or not prediction["model_id"]
                         or set(prediction["probabilities"]) != {"BUY", "HOLD", "SELL"}
                         or any(not 0 <= finite(p) <= 1 for p in prediction["probabilities"].values())
                         or not isclose(sum(prediction["probabilities"].values()), 1., abs_tol=1e-6)):
@@ -431,6 +441,90 @@ def open_combined_trade(document, name, signal, plan, quote, rules, now, *, fx=N
                  valid_until_ms=valid_until)
     return trade
 
+def open_smc_trade(document, name, plan, quote, rules, now, *, fx=None):
+    """Fund one qualified Perky SMC setup for an asset class with no Parente model."""
+    row = document["assets"][name]
+    plan_id = plan.get("id", plan.get("key"))
+    if not isinstance(plan_id, str) or not plan_id:
+        raise DataError("SMC setup has no durable identity")
+    consumed = "smc:"+plan_id
+    if consumed in row["consumed"]:
+        raise DataError("SMC setup already consumed")
+    identity = hashlib.sha256((name+":"+row["symbol"]+":"+consumed).encode()).hexdigest()[:24]
+    if (any(t["id"] == identity for t in row["trades"])
+            or any(t["trade_id"] == identity for t in document.get("deleted_paper_trades", {}).values())):
+        raise DataError("SMC setup already traded or removed")
+    if rules.nn_limitations and any(t["status"] == "active" for t in row["trades"]):
+        raise DataError("SMC paper position already open")
+    if (plan.get("source") != "pine_smc" or plan.get("side") != "long"
+            or type(plan.get("signal_end")) is not int or not 0 <= plan["signal_end"] < now
+            or plan.get("expires_ms", 0) <= now or quote["asof_ms"] <= plan["signal_end"]):
+        raise DataError("A current qualified SMC setup is required")
+    entry = finite(quote["ask"], "SMC entry quote", 1e-15)*(1+rules.slippage_rate)
+    stop = finite(plan.get("stop"), "SMC stop", 1e-15)
+    tp1 = finite(plan.get("tp1", plan.get("target")), "SMC TP1", 1e-15)
+    target = finite(plan.get("exit_price", plan.get("target")), "SMC execution target", 1e-15)
+    if not 0 < stop < entry < tp1 <= target:
+        raise DataError("Actual filled entry is outside the SMC stop/target bracket")
+    if exit_distance_pct(entry, target, "long") + 1e-9 < rules.smc_min_exit_distance_pct:
+        raise DataError("Filled SMC entry leaves less than the minimum final-exit distance")
+    from .smc_reachability import require_target
+    require_target(plan, entry, rules, now, row["symbol"])
+    stop_fill, target_fill = stop*(1-rules.slippage_rate), target*(1-rules.slippage_rate)
+    fx = _account_fx(row["symbol"], fx, now)
+    unit_cost = entry*(1+rules.fee_rate)*fx["buy_rate"]
+    unit_risk = unit_cost-stop_fill*(1-rules.fee_rate)*fx["sell_rate"]
+    reward = target_fill*(1-rules.fee_rate)*fx["sell_rate"]-unit_cost
+    if unit_risk <= 0 or reward <= 0:
+        raise DataError("SMC target does not cover recorded trading costs")
+    book = portfolio(document)
+    quantity = max(0., book["cash"])/unit_cost
+    if rules.nn_limitations:
+        risk = min(max(0., book["cost_equity"])*rules.risk_per_trade,
+                   max(0., book["cost_equity"]*rules.max_total_risk-book["open_risk"]),
+                   max(0., book["cost_equity"]-rules.paper_floor-book["open_risk"]))
+        quantity = min(quantity, risk/unit_risk,
+                       max(0., book["cost_equity"])*rules.max_allocation/unit_cost)
+    if quantity <= 0 or (rules.nn_limitations and quantity*entry*fx["buy_rate"] < rules.minimum_notional):
+        raise DataError("Insufficient paper cash or risk budget")
+    interval = plan.get("interval_ms")
+    trade = {"id": identity, "asset": name, "symbol": row["symbol"],
+             "strategy": "neural_network", "side": "long", "entry_origin": "smc_only",
+             "label": "SMC", "signal_end": plan["signal_end"], "probabilities": {}, "model_id": None,
+             "status": "active", "entry": entry, "entry_quote": quote["ask"],
+             "entry_quote_ms": quote["asof_ms"], "stop": stop, "target": target,
+             "tp1": tp1, "tp2": plan.get("tp2"), "smc_entry_plan": copy.deepcopy(plan),
+             "smc_setup_id": plan_id, "smc_consumed_key": consumed,
+             "decision_interval_ms": interval if type(interval) is int and interval > 0 else rules.smc_setup_minutes*60000,
+             "limitations_enabled": rules.nn_limitations,
+             "quantity": quantity, "quote_collateral": quantity*entry,
+             "collateral": quantity*entry*fx["buy_rate"], "entry_fx": fx,
+             "entry_fee_quote": quantity*entry*rules.fee_rate,
+             "entry_fee": quantity*entry*rules.fee_rate*fx["buy_rate"], "initial_risk_usd": quantity*unit_risk,
+             "fee_rate": rules.fee_rate, "slippage_rate": rules.slippage_rate,
+             "opened_ms": now, "last_bar_end": now, "tracking_gap": False, "realized_pnl": 0., "realized_pnl_quote": 0.}
+    row["trades"].append(trade)
+    row["consumed"].append(consumed)
+    document["cash"] -= trade["collateral"]+trade["entry_fee"]
+    if abs(document["cash"]) < 1e-9:
+        document["cash"] = 0.
+    tp2_text = f"; TP2 {trade['tp2']:,.8f}" if trade["tp2"] is not None else "; TP2 pending"
+    text = (f"{name} #{identity[:8]} | SMC PAPER BUY\n"
+            f"{trade['symbol']} | execution {utc(now)}\n"
+            f"Perky SMC setup candle close {utc(plan['signal_end']+1)} | no Parente model for this asset class\n"
+            f"Entry {entry:,.8f}; SMC stop {stop:,.8f}; TP1 {tp1:,.8f}{tp2_text}; "
+            f"execution target {target:,.8f}; quantity {quantity:.8g}\n"
+            f"{_entry_costs(trade)}\n"
+            "Qualified Perky SMC entry. Exit at the recorded SMC stop/target. No exchange order.")
+    event_id = identity+":buy"
+    queue_event(document, event_id, "telegram", text, now, trade)
+    event = next(e for e in document["outbox"] if e["id"] == event_id)
+    event.update(alert_type="paper_entry", trade_id=identity, asset=name,
+                 symbol=trade["symbol"], observed_ms=now, expires_ms=plan["expires_ms"],
+                 valid_until_ms=plan["expires_ms"])
+    return trade
+
+
 def normalize_manual_order(request_id, budget_mode, budget_usd=None, source_position_id=None, manual_price=None, exit_mode=None):
     if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
         raise DataError("Invalid manual paper request ID")
@@ -555,16 +649,19 @@ def close_trade(document, trade, price, now, reason, *, exit_signal=None, fx=Non
     if exit_signal is not None:
         trade["exit_decision"] = copy.deepcopy(exit_signal)
     currency = trade["symbol"].split("/")[-1]
-    trigger = {"stop": "SMC STOP" if trade["entry_origin"] == "smc_parente" else "RECORDED STOP",
+    trigger = {"stop": "SMC STOP" if trade["entry_origin"] in {"smc_parente", "smc_only"} else "RECORDED STOP",
                "target": "SMC TARGET", "Parente SELL": "PARENTE SELL",
                "choch_bos": "SMC CHoCH/BOS REVERSAL"}.get(reason, reason.upper())
     decision = trade.get("exit_decision")
-    model_context = (f"Exit {_model_description(decision['model_id'])} | Binance spot/USDT 4H\n"
+    smc_only = trade.get("entry_origin") == "smc_only"
+    model_context = (f"Perky SMC entry candle close {utc(trade['signal_end']+1)} | no Parente model for this asset class"
+                     if smc_only else f"Exit {_model_description(decision['model_id'])} | Binance spot/USDT 4H\n"
                      f"Exit decision candle close {utc(decision['signal_end']+1)}\n"
                      f"{_probabilities_text(decision)}" if decision is not None else
                      f"Entry confirmation: {_model_description(trade['model_id'])} | Binance spot/USDT 4H\n"
                      f"Entry decision candle close {utc(_entry_decision(trade)['signal_end']+1)}")
-    title = ("SMC + PARENTE PAPER EXIT · CHoCH/BOS" if reason == "choch_bos" else
+    title = ("SMC PAPER EXIT · CHoCH/BOS" if smc_only and reason == "choch_bos" else "SMC PAPER SELL" if smc_only else
+             "SMC + PARENTE PAPER EXIT · CHoCH/BOS" if reason == "choch_bos" else
              "SMC + PARENTE PAPER SELL" if trade.get("entry_origin") == "smc_parente" else "PARENTE PAPER SELL")
     text = (f"{trade['asset']} #{trade['id'][:8]} | {title} | {trigger}\n"
             f"{trade['symbol']} | execution {utc(now)}\n{model_context}\n"

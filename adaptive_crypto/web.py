@@ -546,6 +546,12 @@ def create_app(runtime, chart_provider=None, gex_provider=None, restart_callback
         return jsonify(chart), 503 if chart.get("stale") else 200
     @app.get("/api/gex/<name>")
     def api_gex(name):
+        from .asset_class import NOT_APPLICABLE_GEX, uses_gex
+        cfg = runtime.assets.get(name)
+        if cfg is not None and not uses_gex(cfg):
+            response = jsonify({"status": "unavailable", "applicable": False, "error": NOT_APPLICABLE_GEX})
+            response.headers["Cache-Control"] = "no-store"
+            return response
         try:
             profile = runtime.gex.get(name)
         except KeyError:

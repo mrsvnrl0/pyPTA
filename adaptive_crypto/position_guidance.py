@@ -1,6 +1,7 @@
 """Three independent exit guides for manually recorded positions."""
 import copy
 
+from . import market_calendar
 from .core import DataError, H4, finite
 from .gex_targets import select_target, rules_for_target
 from .holding_targets import monitor_holding_targets
@@ -26,7 +27,7 @@ def protective_structure(position, structure, now):
     interval = structure.get("interval_ms", H4)
     label = "Perky SMC"
     current = bool(structure.get("source") == "pine_smc" and not structure.get("error") and structure.get("symbol") == position.get("symbol")
-                   and structure.get("end_ms") == now//interval*interval-1
+                   and structure.get("end_ms") == market_calendar.latest_close(now, interval)
                    and structure.get("expires_ms", 0) > now)
     broken = level.get("broken_ms")
     started = max(position.get("opened_ms", 0), position.get("spot_correction", {}).get("corrected_ms", 0))

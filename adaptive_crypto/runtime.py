@@ -22,6 +22,9 @@ from .connections import Connections
 from .administration import ActivityGate
 from .feed_diagnostics import record_feed_observation
 from .currency_conversion import CurrencyConversions, validate_fx
+from . import market_calendar
+from .asset_class import (NOT_APPLICABLE_GEX, asset_class, not_applicable_reading, rules_for,
+                          uses_gex, uses_nn)
 
 
 def _position_smc_indicators(pine, side=None):
@@ -104,6 +107,14 @@ class DashboardRuntime:
         from .market_brief import MarketBrief
         self.market_brief = MarketBrief(self, credential_directory)
 
+    def _clock(self, symbol):
+        """Completed-candle clock for a pair; injected test providers are continuous."""
+        clock = getattr(self.provider, "clock", None)
+        try:
+            return clock(symbol) if callable(clock) else market_calendar.CONTINUOUS
+        except Exception:
+            return market_calendar.CONTINUOUS
+
     def scan_once(self):
         with self.activity_gate.activity():
             if not self.stop.is_set():
@@ -116,8 +127,15 @@ class DashboardRuntime:
         from .pine_guidance import analyse_pine_market
         from .smc_position_context import monitor_smc_structure
         from .pine_alerts import monitor_pine_setups, monitor_pine_alerts
+        set_assets = getattr(self.provider, "set_assets", None)
+        if callable(set_assets):
+            set_assets(self.assets)
         setup_interval = self.rules.smc_setup_minutes * 60000
         for name, cfg in self.assets.items():
+          # FOREX and stock sessions close; their completed-candle gates follow the
+          # vendor-observed session clock. Crypto keeps plain UTC arithmetic.
+          with market_calendar.use_clock(self._clock(cfg["symbol"])):
+            neural, smc_rules = uses_nn(cfg), rules_for(self.rules, cfg)
             errors, cache = {}, {}
             try:
                 now = self.provider.now()
@@ -129,7 +147,8 @@ class DashboardRuntime:
                     cache[H4] = self.provider.candles(cfg["symbol"], H4, now)
                 except Exception as exc:
                     errors["4h"] = safe_error(exc)
-            reading = self.engine.read(name, cache.get(H4, []), now, errors)
+            reading = (self.engine.read(name, cache.get(H4, []), now, errors) if neural
+                       else not_applicable_reading(now))
             for interval in dict.fromkeys((M5, setup_interval, H4)):
                 if interval in cache:
                     continue
@@ -153,12 +172,15 @@ class DashboardRuntime:
                 except Exception:
                     cache[interval] = []
             try:
-                profile = self.gex.snapshot(name)
+                profile = (self.gex.snapshot(name) if uses_gex(cfg) else
+                           {"status": "unavailable", "applicable": False, "error": NOT_APPLICABLE_GEX})
             except Exception as exc:
                 profile = {"status": "unavailable", "error": safe_error(exc)}
+            market_state = None
             try:
                 quote = self.provider.quotes([cfg["symbol"]]).get(cfg["symbol"])
                 observed = self.provider.now()
+                market_state = quote.get("market_state") if isinstance(quote, dict) else None
                 if "clock" not in errors:
                     quote = fresh_quote(quote, observed)
             except Exception as exc:
@@ -180,20 +202,21 @@ class DashboardRuntime:
                 except Exception as exc:
                     fx_quote = None
                     fx_error = safe_error(exc)
-            reading = self.engine.read(name, cache.get(H4, []), observed, errors)
+            reading = (self.engine.read(name, cache.get(H4, []), observed, errors) if neural
+                       else not_applicable_reading(observed))
             high, low = cache.get(setup_interval, []), cache.get(M5, [])
             try:
                 if errors.get("clock") or errors.get(f"{self.rules.smc_setup_minutes}m"):
                     raise DataError(errors.get("clock") or errors[f"{self.rules.smc_setup_minutes}m"])
-                pine = run_perky_strategy(high, observed, self.rules, context_feeds=context_feeds)
+                pine = run_perky_strategy(high, observed, smc_rules, context_feeds=context_feeds)
             except Exception as exc:
-                pine = unavailable_smc(self.rules, observed, safe_error(exc))
+                pine = unavailable_smc(smc_rules, observed, safe_error(exc))
             structure = self.positions.transaction(lambda doc: monitor_smc_structure(
                 doc, name, cfg["symbol"], pine, high, observed, self.rules.market_mode))
             from .smc_reachability import build_context
-            reachability_context = build_context(pine, high, cache.get(H4, []), self.rules, observed,
+            reachability_context = build_context(pine, high, cache.get(H4, []), smc_rules, observed,
                                                  cfg["symbol"], errors.get("clock") or errors.get("4h"))
-            market = analyse_pine_market(pine, high, quote, self.rules,
+            market = analyse_pine_market(pine, high, quote, smc_rules,
                                          observed, cfg["symbol"], profile, reachability_context=reachability_context)
             declaration = getattr(self.provider, "candle_source", {})
             source = copy.deepcopy(declaration) if isinstance(declaration, dict) else {}
@@ -209,7 +232,8 @@ class DashboardRuntime:
                           interval_ms=setup_interval, completed_only=True)
             market.update(pine_structure=pine, structure=structure, nn=reading, input_source=source,
                           account_currency="USD", account_conversion=copy.deepcopy(fx_quote),
-                          account_conversion_error=fx_error)
+                          account_conversion_error=fx_error, asset_class=asset_class(cfg),
+                          market_state=market_state)
             market["gex_context"]["pine_structure"] = pine
             self.positions.transaction(lambda doc: monitor_pine_setups(doc, name, cfg["symbol"], market, observed))
             self.positions.transaction(lambda doc: monitor_pine_alerts(doc, name, cfg["symbol"], pine, observed))
@@ -229,14 +253,23 @@ class DashboardRuntime:
                 self.chart_fallback[name] = {"candles": copy.deepcopy(cache.get(H4, [])),
                                              "quote": copy.deepcopy(quote), "asof_ms": observed}
             try:
-                if not self.paused:
+                if not neural and not self.paused:
+                    # No Parente model for this asset class: a qualified Perky SMC plan
+                    # is the whole paper entry decision.
+                    from .smc_paper import evaluate_smc_only
+                    result = evaluate_smc_only(self.engine, name, quote, low, observed, errors,
+                                               smc_market=market, fx_quote=fx_quote, rules=smc_rules,
+                                               market_state=market_state, paused=self.paused)
+                    result["neural"] = {**reading, **result["neural"], "status": "NOT_APPLICABLE"}
+                elif not self.paused:
                     result = self.engine.evaluate(name, quote, cache.get(H4, []), low, observed, errors,
                                                   smc_market=market, neural_reading=reading, fx_quote=fx_quote)
                 else:
                     result = {"name": name, "symbol": cfg["symbol"], "asof_ms": observed,
                               "quote": quote, "errors": errors, "neural": {**reading, "status": "PAUSED"}}
                 result.update(account_currency="USD", account_conversion=copy.deepcopy(fx_quote),
-                              account_conversion_error=fx_error)
+                              account_conversion_error=fx_error, asset_class=asset_class(cfg),
+                              market_state=market_state)
                 with self.lock:
                     self.data[name] = result
                     record_feed_observation(self, name, market, errors, observed)
@@ -281,13 +314,14 @@ class DashboardRuntime:
             # Always calculate confluence for both target boxes, regardless of the paper model.
             from .pine_guidance import pine_confluence
             pine = self.market.get(name, {}).get("pine_structure", {})
-            gex_context = pine_confluence(pine, quote, rules, profile, now, cfg["symbol"], bars=holding_high)
+            gex_context = pine_confluence(pine, quote, rules_for(rules, cfg), profile, now, cfg["symbol"], bars=holding_high)
             gex_context["pine_structure"] = pine
             self.positions.monitor_buy_watches(name, cfg["symbol"], holding_high, holding_low, quote, rules, now, clock_error, gex_context)
             if positions:
                 from .position_guidance import monitor_position_guidance
                 reading = (neural_reading if neural_reading is not None else
-                           self.engine.read(name, neural_bars, now, errors))
+                           self.engine.read(name, neural_bars, now, errors) if uses_nn(cfg)
+                           else not_applicable_reading(now))
                 if clock_error:
                     reading = {"signal": None, "error": clock_error, "expires_ms": now}
                 self.positions.transaction(lambda doc: monitor_position_guidance(
@@ -366,13 +400,14 @@ class DashboardRuntime:
             position["structure_quality_current"] = bool(structure and not structure.get("error") and structure.get("expires_ms",0)>now)
             position["smc_indicators"] = _position_smc_indicators(row.get("pine_structure") or {}, position["side"])
             from .smc_reachability import assess_target
-            position["target_reachability"] = {method: assess_target(row.get("reachability_context"),
-                quote["bid" if position["side"] == "long" else "ask"] if quote else None,
-                (position.get("position_targets", {}).get(method) or {}).get("price"),
-                position["side"], self.rules, now, position["symbol"])
-                for method in ("smc", "gex_smc")} if position["status"] == "open" else {}
-            position["target_guidance"] = {method: target_advice(position, position.get("position_targets", {}).get(method), quote, now, structure)
-                                           for method in ("smc", "gex_smc")}
+            with market_calendar.use_clock(self._clock(position["symbol"]) if position["feed_enabled"] else None):
+                position["target_reachability"] = {method: assess_target(row.get("reachability_context"),
+                    quote["bid" if position["side"] == "long" else "ask"] if quote else None,
+                    (position.get("position_targets", {}).get(method) or {}).get("price"),
+                    position["side"], self.rules, now, position["symbol"])
+                    for method in ("smc", "gex_smc")} if position["status"] == "open" else {}
+                position["target_guidance"] = {method: target_advice(position, position.get("position_targets", {}).get(method), quote, now, structure)
+                                               for method in ("smc", "gex_smc")}
             guidance = position.get("nn_guidance")
             if guidance and (not quote or guidance.get("expires_ms", 0) <= now):
                 guidance.update(light="WAIT", action_label="WAIT FOR FRESH NN / QUOTE")

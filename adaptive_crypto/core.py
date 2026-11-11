@@ -9,6 +9,8 @@ import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
+from . import market_calendar
+
 
 ENGINE_VERSION = "smc-parente-v1"
 
@@ -120,6 +122,13 @@ class Rules:
     max_total_risk: float = 0.02
     max_allocation: float = 0.25
     minimum_notional: float = 10.0
+    # Paper costs and minimum target distance for the Perky-SMC-only asset classes.
+    forex_fee_rate: float = 0.0
+    forex_slippage_rate: float = 0.0001
+    forex_min_exit_distance_pct: float = 0.0
+    stock_fee_rate: float = 0.0
+    stock_slippage_rate: float = 0.0005
+    stock_min_exit_distance_pct: float = 0.0
 
     @property
     def combined(self):
@@ -168,6 +177,10 @@ class Rules:
         if not 0 <= self.perky_structure_sl_buffer_atr <= 2:
             raise DataError("Perky structure stop buffer must be in [0, 2] ATR")
         if not 0<=self.fee_rate<.05 or not 0<=self.slippage_rate<.05:raise DataError("Fee/slippage must be fractions below 0.05")
+        for kind in ("forex", "stock"):
+            if (not 0 <= getattr(self, kind+"_fee_rate") < .05 or not 0 <= getattr(self, kind+"_slippage_rate") < .05
+                    or not 0 <= getattr(self, kind+"_min_exit_distance_pct") <= 100):
+                raise DataError(kind.capitalize()+" fee/slippage must be fractions below 0.05 and the exit distance 0 to 100 percent")
         if not 0<self.nn_stop_loss<=.10:raise DataError("Manual paper stop must be in (0, 0.10]")
         if not 0<=self.paper_floor<self.paper_equity:raise DataError("Require 0 <= paper_floor < paper_equity")
         if self.risk_per_trade>self.max_total_risk:raise DataError("Per-trade risk exceeds portfolio risk")
@@ -252,6 +265,8 @@ def load_settings(path):
         name = str(entry.get("name", "")).strip().upper()
         pair = normalise_pair(entry.get("symbol", ""))
         digits = entry.get("price_decimals", 3)
+        from .asset_class import CRYPTO, validate_asset_class
+        kind = validate_asset_class(entry.get("asset_class"))
         if not name.isalnum() or name in assets or pair in pairs:
             raise DataError("Asset names and pairs must be distinct")
         if name != pair.split("/")[0]:
@@ -260,6 +275,8 @@ def load_settings(path):
         if type(digits) is not int or not 0 <= digits <= 10:
             raise DataError("price_decimals must be an integer from 0 to 10")
         assets[name] = {"symbol": pair, "price_decimals": digits}
+        if kind != CRYPTO:
+            assets[name]["asset_class"] = kind
         pairs.add(pair)
     if not assets:
         raise DataError("Enable at least one asset")
@@ -304,10 +321,11 @@ def validate_candles(candles, interval, now, minimum=1, fresh=True):
             raise DataError("Wrong candle timestamp units, alignment, or interval")
         if bar.end >= now:
             raise DataError("An uncompleted candle reached the signal engine")
-        if previous is not None and bar.t != previous + interval:
+        if previous is not None and not market_calendar.follows(previous, bar.t, interval):
             raise DataError("Duplicate, unordered, or missing candles")
         previous = bar.t
-    if fresh and now - candles[-1].end > interval + 5000:
+    if fresh and (candles[-1].end < market_calendar.latest_close(now, interval) if market_calendar.sessioned()
+                  else now - candles[-1].end > interval + 5000):
         raise DataError("Completed candle feed is stale")
     return candles
 

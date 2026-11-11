@@ -10,6 +10,7 @@ import copy
 import math
 from dataclasses import replace
 
+from . import market_calendar
 from .core import Candle, DataError, H4, atr_series, finite, validate_candles
 from .perky_smc import ATR_LEN, run_perky_strategy, settings_from_rules
 
@@ -21,7 +22,7 @@ LABELS = {"supported":"Structurally supported", "mixed":"Mixed structural eviden
 def completed_bias_bars(bars, minutes, now):
     """Never fill a gap or aggregate a partial/current UTC day."""
     validate_candles(bars, H4, now, 1)
-    if bars[-1].end != now//H4*H4-1:
+    if bars[-1].end != market_calendar.latest_close(now, H4):
         raise DataError("Latest completed selected-market 4H candle is missing")
     if minutes == 240:
         return list(bars)
@@ -109,7 +110,7 @@ def build_context(structure, bars, higher_bars, rules, now, symbol, error=None):
             raise DataError("Choose a reachability bias timeframe higher than the SMC chart timeframe")
         validate_candles(bars,interval,now,max(3,rules.smc_reach_atr_period))
         if (structure.get("status")!="ready" or structure.get("last_closed_ms")!=bars[-1].end or
-                bars[-1].end != now//interval*interval-1):
+                bars[-1].end != market_calendar.latest_close(now, interval)):
             raise DataError("Reachability requires current matching completed SMC candles")
         history=completed_bias_bars(higher_bars,rules.smc_reach_bias_minutes,now)
         need=max(2*rules.smc_reach_swing_len+3,ATR_LEN+1,rules.smc_reach_atr_period+1,rules.smc_reach_balance_bars)

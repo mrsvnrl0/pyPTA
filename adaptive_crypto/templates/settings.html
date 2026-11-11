@@ -15,18 +15,20 @@
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <section class="settings-card" aria-labelledby="pairs-title"><h2 id="pairs-title">Currency pairs</h2>
 <p class="muted">Choose any pair available on Deribit or Binance using BASE/QUOTE. Deribit is preferred; a pair absent from its market catalog uses Binance spot. Select Binance spot below to use it directly. Each pair keeps its own quote currency, so different quotes can be enabled together. The paper account holds USD cash; fresh exchange conversions translate its budgets and trading results without changing native prices. SMC, charts and new position prices and targets use the applied pair. Existing positions retain their recorded native prices and saved levels. Parente always reads its original Binance spot/USDT training inputs for the base asset, independently of this setting. DVOL has its own Deribit-only pairs section.</p>
+<p class="muted">Perky SMC also runs on FOREX and stocks. Set <strong>Asset class</strong> to FOREX for any currency pair (EUR/USD, USD/JPY, EUR/GBP) or to Stock for a listed share or ETF written as TICKER/CURRENCY (AAPL/USD). These use Yahoo Finance candles and last prices, follow market sessions, and run Perky SMC only: Parente and Deribit GEX stay crypto-only. A qualified long Perky SMC plan opens their paper trade on its own, using the FOREX and stock paper costs below, and it closes at its recorded stop or target (or a CHoCH/BOS reversal when that exit strategy is selected). Only USD-quoted instruments can be paper traded.</p>
 <p class="muted" id="active-market-pairs"><strong>Active SMC and GEX pairs:</strong> {% for name, cfg in (active_assets|default(s.market)).items() %}{{ cfg.symbol }}{{ ' · ' if not loop.last else '' }}{% endfor %}. Save edits, then choose Apply saved settings to switch every enabled asset and refresh its analysis.</p>
 <div id="asset-rows">
 {% for entry in document.assets %}
 <div class="asset-settings-row">
 <label>Asset name<input data-asset-field="name" type="text" value="{{ entry.name }}" required maxlength="30"></label>
 <label>Currency pair<input data-asset-field="symbol" type="text" value="{{ entry.symbol }}" required list="pair-suggestions"></label>
+<label>Asset class<select data-asset-field="asset_class">{% for value, label in [('crypto','Crypto'),('forex','FOREX'),('stock','Stock')] %}<option value="{{ value }}" {{ 'selected' if (entry.asset_class|default('crypto')) == value else '' }}>{{ label }}</option>{% endfor %}</select></label>
 <label>Status<select data-asset-field="enabled"><option value="true" {{ 'selected' if entry.enabled else '' }}>Enabled</option><option value="false" {{ 'selected' if not entry.enabled else '' }}>Disabled</option></select></label>
 <label>Price decimals<input data-asset-field="price_decimals" type="number" min="0" max="10" step="1" value="{{ entry.price_decimals }}" required></label>
 <button type="button" class="secondary remove-asset" aria-label="Remove {{ entry.name }} pair">Remove</button>
 </div>{% endfor %}</div>
 <button type="button" class="secondary" id="add-asset">Add currency pair</button>
-<datalist id="pair-suggestions">{% for pair in ['BTC/USDC','ETH/USDC','SOL/USDC','BTC/USD','ETH/USD','XRP/USDC','BTC/EUR','ETH/BTC'] %}<option value="{{ pair }}"></option>{% endfor %}</datalist>
+<datalist id="pair-suggestions">{% for pair in ['BTC/USDC','ETH/USDC','SOL/USDC','BTC/USD','ETH/USD','XRP/USDC','BTC/EUR','ETH/BTC','EUR/USD','GBP/USD','USD/JPY','AAPL/USD','MSFT/USD','NVDA/USD','SPY/USD'] %}<option value="{{ pair }}"></option>{% endfor %}</datalist>
 </section>
 <section class="settings-card"><h2>Dashboard refresh</h2><div class="settings-grid"><label>Refresh interval (seconds)<input id="refresh-seconds" type="number" min="5" max="300" step="any" value="{{ document.refresh_seconds }}" required></label></div></section>
 <section class="settings-card" id="model-settings"><h2>Analysis and simulation settings</h2>

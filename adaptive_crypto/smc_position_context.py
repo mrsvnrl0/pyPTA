@@ -1,5 +1,6 @@
 """Adapt the Perky SMC strategy snapshot for existing holding risk lights."""
 import copy
+from . import market_calendar
 from .core import utc
 from .storage import queue_event
 from .position_options import alerts_enabled, monitored_position
@@ -9,7 +10,7 @@ from .position_alerts import price, native_quote
 def monitor_smc_structure(document, asset, symbol, structure, bars, now, market_mode="spot"):
     interval = structure.get("interval_ms", bars[-1].interval if bars else 1800000)
     end = bars[-1].end if bars else None
-    ready = structure.get("status") == "ready" and end == now//interval*interval-1
+    ready = structure.get("status") == "ready" and end == market_calendar.latest_close(now, interval)
     previous = document.setdefault("market_structure", {}).get(asset, {})
     state = {"source": "pine_smc", "symbol": symbol, "interval_ms": interval,
              "bar_ms": bars[-1].t if bars else None, "end_ms": end,

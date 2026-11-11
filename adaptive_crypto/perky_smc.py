@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 
+from . import market_calendar
 from .core import Candle, DataError, finite
 
 SOURCE = "perky_smc_v5"
@@ -124,7 +125,7 @@ def _bars(candles):
             raise DataError("Invalid or mixed Perky SMC candle intervals")
         if bar.h < max(bar.o, bar.c) or bar.l > min(bar.o, bar.c) or bar.l > bar.h:
             raise DataError("Inconsistent Perky SMC OHLC bounds")
-        if previous is not None and bar.t != previous + interval:
+        if previous is not None and not market_calendar.follows(previous, bar.t, interval):
             raise DataError("Duplicate, unordered, or missing Perky SMC candles")
         previous = bar.t
     return result

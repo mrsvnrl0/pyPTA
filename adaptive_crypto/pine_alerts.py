@@ -1,6 +1,7 @@
 """Deduplicated Pine-derived setup notifications through the existing outbox."""
 import copy
 from .storage import queue_event
+from . import market_calendar
 from .core import utc
 from .position_alerts import price, native_quote
 
@@ -76,7 +77,7 @@ def monitor_pine_alerts(document, asset, symbol, structure, now):
     end = structure.get("last_closed_ms")
     if not isinstance(interval, int) or not isinstance(end, int) or interval <= 0:
         return
-    if end != now // interval * interval - 1:
+    if end != market_calendar.latest_close(now, interval):
         return
     close = structure.get("close")
     if close is None:

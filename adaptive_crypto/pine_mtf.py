@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 
+from adaptive_crypto import market_calendar
 from adaptive_crypto.core import Candle
 
 
@@ -71,7 +72,7 @@ def _valid_prefix(feed, interval, last_chart_end):
             break
         if not _valid_candle(candle, interval):
             break
-        if prev_t is not None and candle.t != prev_t + interval:
+        if prev_t is not None and not market_calendar.follows(prev_t, candle.t, interval):
             break
         valid.append(candle)
         prev_t = candle.t
@@ -180,6 +181,6 @@ def build_bias_series(chart_bars, feeds):
                 continue
             j = pos - 1
             boundary = (end + 1) // tf * tf - 1
-            if candles[j].end == boundary:
+            if candles[j].end == boundary or (market_calendar.sessioned() and candles[j].end >= end - tf):
                 result[i][tf] = biases[j]
     return result

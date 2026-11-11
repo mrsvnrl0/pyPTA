@@ -25,7 +25,8 @@ let savedRows = rows.innerHTML;
 document.getElementById('add-asset').addEventListener('click', () => {
   const row = rows.firstElementChild.cloneNode(true);
   row.querySelectorAll('input').forEach(input => { input.value = input.dataset.assetField === 'price_decimals' ? '3' : ''; });
-  row.querySelector('select').value = 'true';
+  row.querySelector('select[data-asset-field="enabled"]').value = 'true';
+  row.querySelector('select[data-asset-field="asset_class"]').value = 'crypto';
   row.querySelector('button').setAttribute('aria-label', 'Remove new currency pair');
   rows.append(row);
   row.querySelector('input').focus();
