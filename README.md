@@ -56,3 +56,5 @@ This clean installation starts with fresh settings and current-format databases.
 On Ubuntu, create a virtual environment, install `requirements-neural.txt`, and use its Python interpreter with the same dashboard command. Use `/opt/pyPTA` as the service working directory and preserve its deployment credential key and HTTPS configuration. `--once` performs one public-data scan without AI or Telegram delivery.
 
 Python regression files and JavaScript browser checks are grouped in `tests/`. Create a maintainable source archive with `python tools/source_release.py --label parente-smc`; see [release verification](docs/RELEASE_BASELINE.md) for checks and Windows staging.
+
+<!-- # Auto-synced via oc-sync -->
