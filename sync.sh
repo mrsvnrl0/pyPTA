@@ -7,8 +7,8 @@ set -e
 REPO_DIR="/home/ubuntu/projects/pyPTA"
 cd "$REPO_DIR"
 
-# Check for changes
-if git diff --quiet && git diff --cached --quiet; then
+# Check for changes (including untracked)
+if git diff --quiet && git diff --cached --quiet && [[ -z "$(git ls-files --others --exclude-standard)" ]]; then
     echo "No changes to sync."
     exit 0
 fi
