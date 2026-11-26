@@ -65,7 +65,7 @@ def feature_frame(candles, volume_stats):
     for name in PATTERNS:
         result[name] = getattr(ta, name)(o, h, l, c)/100
     dates = pd.to_datetime([b.t for b in candles], unit="ms", utc=True)
-    result["DayOfWeek"], result["Month"], result["Hourly"] = dates.dayofweek, dates.month, dates.hour/4
+    result["DayOfWeek"], result["Month"], result["Hourly"] = dates.day_of_week, dates.month, dates.hour/4
     return result.loc[:, FEATURES].replace([np.inf, -np.inf], np.nan)
 
 

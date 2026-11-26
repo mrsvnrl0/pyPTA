@@ -35,7 +35,7 @@ def register_connection_routes(app, runtime, position_payload):
         if not request.is_json:
             return response({"error": "Expected a JSON connection request."}, 400)
         try:
-            fields = ({"provider", "model", "api_key"} if kind == "ai" else {"bot_token", "chat_id"}) if action == "save" else set()
+            fields = ({"provider", "model", "api_key", "base_url"} if kind == "ai" else {"bot_token", "chat_id"}) if action == "save" else set()
             optional = {"prompt"} if kind == "ai" and action == "save" else set()
             payload = position_payload(fields, optional)
             if action == "check":

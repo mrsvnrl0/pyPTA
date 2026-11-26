@@ -60,6 +60,9 @@ class Rules:
     nn_model_id: str = "parente_mlp_v1"
     nn_limitations: bool = True
     nn_stop_loss: float = 0.10
+    nn_min_signal_margin: float = 0.10
+    nn_min_signal_probability: float = 0.0
+    nn_boundary_grace_seconds: float = 60.0
     paper_exit_mode: str = "stop_tp3_parente"
     market_mode: str = "spot"
     market_data_source: str = "deribit_first"
@@ -182,6 +185,12 @@ class Rules:
                     or not 0 <= getattr(self, kind+"_min_exit_distance_pct") <= 100):
                 raise DataError(kind.capitalize()+" fee/slippage must be fractions below 0.05 and the exit distance 0 to 100 percent")
         if not 0<self.nn_stop_loss<=.10:raise DataError("Manual paper stop must be in (0, 0.10]")
+        if not 0 <= self.nn_min_signal_margin <= 1:
+            raise DataError("Parente conviction margin must be in [0, 1]")
+        if not 0 <= self.nn_min_signal_probability <= 1:
+            raise DataError("Parente minimum probability must be in [0, 1]")
+        if not 0 <= self.nn_boundary_grace_seconds <= 300:
+            raise DataError("Parente boundary grace must be in [0, 300] seconds")
         if not 0<=self.paper_floor<self.paper_equity:raise DataError("Require 0 <= paper_floor < paper_equity")
         if self.risk_per_trade>self.max_total_risk:raise DataError("Per-trade risk exceeds portfolio risk")
         if not 0<self.smc_stop_buffer_bps<=100:raise DataError("SMC stop buffer must be in (0, 100] bps")

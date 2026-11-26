@@ -18,6 +18,7 @@ Automatic entries require all of the following:
 
 - A current qualified Perky sweep or internal CHoCH plan using the configured Filtered inputs. The app defaults to the balanced crypto preset; momentum marks do not supply trade brackets.
 - Current Parente BUY on the latest completed Binance 4H candle.
+- The selected label leads the runner-up class by the configured conviction margin (default 0.10). A plan confirmed exactly on the 4H boundary may instead use the previous bar's BUY for the configured grace window (default 60 seconds) while the new bar is HOLD.
 - A fresh exact-pair price from the selected dashboard feed within the plan's stop/entry/target bracket, valid clocks and current monitoring history.
 - Available paper cash and the enabled allocation/risk checks.
 
@@ -25,7 +26,7 @@ The Perky SMC plan fixes the recorded stop and TP1–TP3. TP1 and TP2 remain int
 
 A TP3 hit closes the remaining quantity in full. A later eligible Parente SELL can close it before TP3. There is no TP1 partial exit. BUY uses the selected market's fresh price plus configured slippage; exits use its applicable fresh reference or monitored level minus the recorded slippage. Fees are charged on both sides using the trade's recorded rates. The Deribit index quote is a paper simulation reference, not an executable exchange order book.
 
-With paper allocation limits enabled, position count, per-trade/total risk, allocation, floor, spread and minimum-order checks constrain entries. Disabling those limits allows available-cash sizing while retaining the SMC entry requirement, Parente confirmation and recorded SMC stop/target. Trades preserve their levels and costs when Settings changes. Durable setup/candle identities and transactionally stored notifications prevent repeated scans from duplicating an entry.
+With paper allocation limits enabled, position count, per-trade/total risk, allocation, floor, spread and minimum-order checks constrain entries. Disabling those limits allows available-cash sizing while retaining the SMC entry requirement, Parente confirmation and recorded SMC stop/target. Trades preserve their levels and costs when Settings changes. Durable setup/candle identities and transactionally stored notifications prevent repeated scans from duplicating an entry. Each material change in the decision outcome is appended to `decisions` (SQLite collection `decision`) with the signal candle, probabilities, Parente confirmation source and result, so the entry and blocking history is inspectable after the fact.
 
 Paper alerts identify the pair, Parente artifact and UTC decision candle separately from execution time. Entry messages show class probabilities, recorded fee rate, entry fee and slippage. Exit messages distinguish SMC stop/target exits from a new Parente SELL, and show gross P/L, entry/exit fees and net P/L. A queued entry expires with its entry evidence and is cancelled if the authoritative trade has closed or been deleted; the exit record can still be delivered.
 

@@ -91,9 +91,10 @@ class DeepSeekProviderTests(unittest.TestCase):
                 self.assertEqual(ai_request({"provider":provider,"model":"example","api_key":"dummy"},{}),"original")
                 self.assertEqual(request.call_args.args,("POST",endpoint))
 
+    @patch("adaptive_crypto.ai_providers._session", None)
     @patch("adaptive_crypto.ai_providers.requests.Session")
     def test_transport_failure_messages_do_not_leak_keys_or_provider_bodies(self,session):
-        client=session.return_value.__enter__.return_value
+        client=session.return_value
         response=Mock()
         client.request.return_value=response
         for status in (401,403,404,429,500):

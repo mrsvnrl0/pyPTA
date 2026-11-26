@@ -6,7 +6,7 @@ from urllib.parse import quote, urlsplit
 
 from .ai_providers import ProviderError, request_json
 from .ai_prompts import DEFAULT_MARKET_PROMPT, effective_prompt
-from .connection_credentials import PROVIDERS, model_id, secret
+from .connection_credentials import PROVIDER_SPECS, model_id, secret
 
 INSTRUCTIONS = DEFAULT_MARKET_PROMPT
 # Response acceptance bound; the requested three searches are not a billing guarantee.
@@ -184,8 +184,12 @@ def _deepseek_brief(config, context):
 
 def grounded_brief(config, context):
     provider = config["provider"]
-    if provider not in PROVIDERS:
+    spec = PROVIDER_SPECS.get(provider)
+    if spec is None:
         raise ProviderError("Choose a supported AI provider in Settings.")
+    if not spec.web_search:
+        raise ProviderError("Custom endpoints cannot verify web-researched Home briefs. "
+                            "Home market research needs OpenAI, Gemini or DeepSeek; signal commentary works with custom endpoints.")
     if provider == "deepseek":
         return _deepseek_brief(config, context)
     model = model_id(config["model"], provider)
@@ -195,7 +199,11 @@ def grounded_brief(config, context):
     suggestions = ""
     blocks = []
     if provider == "openai":
-        body = request_json("POST", "https://api.openai.com/v1/responses", label="OpenAI market search",
+        # An optional gateway replaces only the transport domain; the response
+        # must still carry native web_search_call items and url_citation
+        # annotations, exactly as it does against official OpenAI.
+        base = (config.get("base_url") or "https://api.openai.com/v1").rstrip("/")
+        body = request_json("POST", base+"/responses", label="OpenAI market search",
                             headers={"Authorization": "Bearer "+key}, timeout=90,
                             payload={"model": model, "store": False, "instructions": instructions,
                                      "input": prompt, "max_output_tokens": 4000,

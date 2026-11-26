@@ -10,7 +10,7 @@
     try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password ? url.href : null; } catch (_) { return null; }
   }
   function stamp(value) { return new Date(value).toISOString().replace('T',' ').slice(0,19)+' UTC'; }
-  function providerName(provider) { return provider === 'gemini' ? 'Gemini' : provider === 'deepseek' ? 'DeepSeek' : 'OpenAI'; }
+  function providerName(provider) { return provider === 'gemini' ? 'Gemini' : provider === 'deepseek' ? 'DeepSeek' : provider === 'custom' ? 'Custom endpoint' : 'OpenAI'; }
   function suggestions(html) {
     // Isolate the provider's search widget styles. Never attach scripts, event
     // handlers, frames or active URLs from returned HTML to the application.

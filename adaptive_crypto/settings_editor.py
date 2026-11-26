@@ -46,7 +46,8 @@ def field_groups(document):
     defaults = asdict(Rules())
     general = {"fee_rate", "slippage_rate", "paper_equity", "paper_floor",
                "risk_per_trade", "max_total_risk", "max_allocation", "minimum_notional", "max_spread_bps"}
-    neural = {"nn_limitations", "nn_stop_loss", "paper_exit_mode"}
+    neural = {"nn_limitations", "nn_stop_loss", "nn_min_signal_margin",
+              "nn_min_signal_probability", "nn_boundary_grace_seconds", "paper_exit_mode"}
     structure = {"smc_setup_minutes", "smc_stop_buffer_bps", "smc_tp_alert_bps",
                  "smc_gex_alignment_bps", "smc_gex_max_basis_bps", "smc_min_exit_distance_pct"}
     for key, value in document["strategy"].items():
@@ -122,6 +123,9 @@ def field_groups(document):
                  "smc_reach_require_cycle": "Require confirmed liquidity-cycle evidence",
                  "nn_limitations": "Apply paper account limits",
                  "nn_stop_loss": "Manual paper fallback stop fraction",
+                 "nn_min_signal_margin": "Minimum Parente label lead (probability fraction)",
+                 "nn_min_signal_probability": "Minimum Parente BUY probability (fraction)",
+                 "nn_boundary_grace_seconds": "4H boundary confirmation grace (seconds)",
                  "forex_fee_rate": "FOREX fee per side (fraction)",
                  "forex_slippage_rate": "FOREX slippage per fill (fraction)",
                  "forex_min_exit_distance_pct": "FOREX minimum SMC final-exit distance (%)",

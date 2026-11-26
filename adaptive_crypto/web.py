@@ -225,6 +225,11 @@ def create_app(runtime, chart_provider=None, gex_provider=None, restart_callback
             data = {"asset": name, "symbol": runtime.assets[name]["symbol"], "candles": [],
                     "structure": {"status": "unavailable"}, "expires_ms": 0,
                     "error": "Waiting for the first Perky SMC scan"}
+        if isinstance(data.get("structure"), dict):
+            # Presentation only: the strategy keeps every active zone, while the
+            # chart and table receive the newest non-nested zones per side.
+            from .smc_runtime import display_zones
+            data["structure"]["zones"] = display_zones(data["structure"].get("zones"))
         response = jsonify(data)
         response.headers["Cache-Control"] = "no-store"
         return response

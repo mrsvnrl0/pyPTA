@@ -122,12 +122,13 @@ class DeepSeekConnectionTests(unittest.TestCase):
         self.credentials.save_ai("deepseek", "deepseek-v4-pro", "")
         self.assertEqual(self.credentials.read("ai")["api_key"], "fixture-deepseek-key")
 
-    def test_invalid_provider_validation_mentions_deepseek(self):
-        with self.assertRaisesRegex(DataError, "OpenAI, Google Gemini or DeepSeek"):
-            self.credentials.save_ai("unknown", "fixture-model", "fixture-key")
+    def test_invalid_provider_validation_mentions_supported_providers(self):
+        for pattern in ("OpenAI, Google Gemini, DeepSeek or Custom", "DeepSeek"):
+            with self.assertRaisesRegex(DataError, pattern):
+                self.credentials.save_ai("unknown", "fixture-model", "fixture-key")
         credentials = ConnectionCredentials(self.directory, environment={"AI_PROVIDER": "unknown"},
                                             protector=fake_protector)
-        with self.assertRaisesRegex(DataError, "OpenAI, Google Gemini or DeepSeek"):
+        with self.assertRaisesRegex(DataError, "OpenAI, Google Gemini, DeepSeek or Custom"):
             credentials.read("ai")
 
     def test_connection_template_exposes_deepseek_and_accurate_help(self):

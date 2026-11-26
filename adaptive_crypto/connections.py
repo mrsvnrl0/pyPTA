@@ -1,20 +1,25 @@
 """Live credential selection and secret-free status shared by every notification worker."""
+from __future__ import annotations
+
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
 from .ai_providers import ProviderError, ai_request, check_telegram
-from .connection_credentials import ConnectionCredentials
+from .connection_credentials import PROVIDER_SPECS, ConnectionCredentials
 from .core import DataError
 
 
 class Connections:
-    def __init__(self, directory, *, credentials=None):
+    def __init__(self, directory: str | Path, *, credentials: ConnectionCredentials | None = None) -> None:
         self.credentials = credentials or ConnectionCredentials(directory)
         self.locks = {kind: threading.RLock() for kind in ("ai", "telegram")}
         self.state_lock = threading.Lock()
         self.observations = {kind: {} for kind in self.locks}
 
-    def status(self, kind):
+    def status(self, kind: str) -> dict[str, Any]:
         metadata = self.credentials.status(kind)
         with self.state_lock:
             observed = dict(self.observations[kind])
@@ -26,16 +31,18 @@ class Connections:
                 "last_check_ms": observed.get("last_check_ms"),
                 "error": metadata["error"] or observed.get("error"), "detail": observed.get("detail")}
 
-    def ai_configuration(self):
+    def ai_configuration(self) -> dict[str, Any]:
         status = self.credentials.status("ai")
         provider = status.get("provider", "openai")
         profile = status.get("profiles", {}).get(provider, {})
         missing = (["connection settings"] if status["error"] else ["enabled connection"] if not status["enabled"] else
-                   (["API key"] if not profile.get("has_key") else [])+(["model"] if not profile.get("model") else []))
+                   (["API key"] if not profile.get("has_key") else [])+(["model"] if not profile.get("model") else [])
+                   + (["endpoint URL"] if PROVIDER_SPECS[provider].endpoint == "required"
+                      and not profile.get("base_url") else []))
         return {"ready": status["configured"], "status": "ready" if status["configured"] else "off",
                 "missing": missing, "model": profile.get("model") or None, "provider": provider}
 
-    def change(self, kind, values=None, *, disable=False):
+    def change(self, kind: str, values: Mapping[str, Any] | None = None, *, disable: bool = False) -> None:
         # A delivery admitted with old credentials finishes before replacement.
         # No market/runtime lock is held while waiting for that bounded request.
         with self.locks[kind]:
@@ -48,7 +55,7 @@ class Connections:
             with self.state_lock:
                 self.observations[kind] = {}
 
-    def check(self, kind):
+    def check(self, kind: str) -> dict[str, Any]:
         with self.locks[kind]:
             try:
                 config = self.credentials.read(kind)
@@ -64,7 +71,7 @@ class Connections:
                 self.observations[kind].update(result, last_check_ms=int(time.time()*1000))
         return self.status(kind)
 
-    def dispatch(self, store, kind, now=None):
+    def dispatch(self, store: Any, kind: str, now: int | None = None) -> bool:
         from .notifications import _dispatch_once, telegram_send, ai_comment
         gate = getattr(store, "activity_gate", None)
         # Activity admission precedes the connection lock, matching route order.

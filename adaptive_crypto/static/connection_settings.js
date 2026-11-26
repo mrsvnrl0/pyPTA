@@ -19,8 +19,17 @@
   }
   function fillAIProfile() {
     const selected = profile();
-    const defaultModel = defaultModels[ai.elements.provider.value] || '';
-    ai.elements.model.placeholder = defaultModel || 'Model ID from your provider account';
+    const provider = ai.elements.provider.value;
+    const isCustom = provider === 'custom';
+    const showEndpoint = isCustom || provider === 'openai';
+    ['ai-endpoint-help'].forEach(id => { document.getElementById(id).hidden = !showEndpoint; });
+    if (ai.elements.base_url) {
+      ai.elements.base_url.parentElement.hidden = !showEndpoint;
+      ai.elements.base_url.value = selected.base_url || '';
+      ai.elements.base_url.required = isCustom && !selected.base_url;
+    }
+    const defaultModel = defaultModels[provider] || '';
+    ai.elements.model.placeholder = isCustom ? 'Model ID served by your endpoint' : defaultModel || 'Model ID from your provider account';
     ai.elements.model.value = selected.model || defaultModel;
     ai.elements.prompt.value = selected.prompt || saved.ai?.default_prompt || '';
   }

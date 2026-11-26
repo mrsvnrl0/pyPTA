@@ -301,7 +301,11 @@ def map_smc(profile, row, now):
         # reconstruct a different SMC block in the options view.
         zones = []
         if fresh and pine.get("status") == "ready":
-            for zone in pine.get("zones", []):
+            # Presentation only: the options view labels every shaded zone as an
+            # order block, so show the newest non-nested blocks per side instead
+            # of the full strategy list.
+            from .smc_runtime import display_order_blocks
+            for zone in display_order_blocks(pine.get("zones", [])):
                 if zone.get("status") not in {"active", "tested", "mitigated"}:
                     continue
                 try:

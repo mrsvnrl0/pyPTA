@@ -8,7 +8,7 @@ import requests
 from contextlib import nullcontext
 from .core import safe_error
 from .position_options import alerts_enabled, paper_alert_allowed
-from .connection_credentials import environment_ai, PROVIDERS, validate_telegram
+from .connection_credentials import environment_ai, PROVIDER_SPECS, validate_telegram
 from .ai_providers import ai_request, ProviderError
 
 
@@ -51,8 +51,11 @@ def ai_configuration(environ=None):
         missing.append("API key")
     if not model:
         missing.append("model")
-    if provider not in PROVIDERS:
+    spec = PROVIDER_SPECS.get(provider)
+    if spec is None:
         missing.append("supported provider")
+    elif spec.endpoint == "required" and not profile.get("base_url"):
+        missing.append("endpoint URL")
     return {"ready": not missing, "status": "off" if missing else "ready",
             "missing": missing, "model": model, "provider": provider}
 

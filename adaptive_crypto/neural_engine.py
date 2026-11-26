@@ -8,7 +8,7 @@ from .core import DataError, H4, M5, exit_distance_pct, finite, passed, safe_err
 from .neural import NeuralModel
 from .neural_input_contract import (PARENTE_BINANCE_USDT, input_cache_identity,
                                     normalise_input_source)
-from .neural_ledger import close_trade, open_combined_trade, _account_fx, effective_exit_mode
+from .neural_ledger import append_decision, close_trade, open_combined_trade, _account_fx, effective_exit_mode
 from .take_profit_alerts import fresh_quote
 
 
@@ -34,6 +34,69 @@ def _fresh_choch_exit(pine, trade, now, configured_interval):
     if not last_closed > trade["opened_ms"]:
         return False
     return True
+
+
+def _conviction(signal, margin=0.0, floor=0.0):
+    """Measure the selected label's lead before an entry may use it."""
+    try:
+        label = signal["label"]
+        probabilities = signal["probabilities"]
+        value = float(probabilities[label])
+        runner_up = max((float(v) for key, v in probabilities.items() if key != label), default=0.0)
+        margin = float(margin or 0.0)
+        floor = float(floor or 0.0)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {"ok": False, "label": None, "probability": 0.0, "runner_up": 0.0,
+                "margin": 0.0, "required_margin": 0.0, "required_probability": 0.0,
+                "reason": "Parente probabilities are unavailable"}
+    lead = value - runner_up
+    ok = value + 1e-9 >= floor and lead + 1e-9 >= margin
+    reason = None
+    if not ok:
+        if value + 1e-9 < floor:
+            reason = (f"Parente {label} {value*100:.1f}% is below the "
+                      f"{floor*100:.1f}% minimum probability")
+        else:
+            reason = (f"Parente {label} {value*100:.1f}% vs {runner_up*100:.1f}% is below the "
+                      f"{margin*100:.1f}-point conviction margin")
+    return {"ok": ok, "label": label, "probability": round(value, 6),
+            "runner_up": round(runner_up, 6), "margin": round(lead, 6),
+            "required_margin": round(margin, 6), "required_probability": round(floor, 6),
+            "reason": reason}
+
+
+def _remember_signal(record, signal):
+    """Keep the last three completed Parente readings for boundary confirmations."""
+    history = record.setdefault("signal_history", [])
+    kept = [item for item in history
+            if isinstance(item, dict) and item.get("signal_end") != signal.get("signal_end")]
+    kept.append(copy.deepcopy(signal))
+    record["signal_history"] = kept[-3:]
+
+
+def _log_decision(document, record, name, now, signal, confirmation, smc_market):
+    """Append one materially changed evaluation outcome to the audit trail."""
+    signal = signal if isinstance(signal, dict) else {}
+    market = smc_market if isinstance(smc_market, dict) else {}
+    proposed = market.get("suggestion") if isinstance(market.get("suggestion"), dict) else {}
+    guide = market.get("guide") if isinstance(market.get("guide"), dict) else {}
+    result = record.get("last_result")
+    fingerprint = {"signal_end": confirmation.get("signal_end", signal.get("signal_end")),
+                   "label": confirmation.get("label", signal.get("label")),
+                   "parente_source": confirmation.get("source", "current"), "result": result}
+    if record.get("last_decision") == fingerprint:
+        return
+    record["last_decision"] = fingerprint
+    entry = {**fingerprint, "id": f"decision:{now}:{name}", "asset": name,
+             "observed_ms": now,
+             "probabilities": copy.deepcopy(confirmation.get("probabilities")
+                                            or signal.get("probabilities") or {}),
+             "model_id": signal.get("model_id"), "grace_ms": confirmation.get("age_ms"),
+             "smc_status": guide.get("status"),
+             "smc_plan_id": proposed.get("id", proposed.get("key")),
+             "smc_plan_signal_end": proposed.get("signal_end"),
+             "executed": bool(result and result.startswith("SMC entry opened"))}
+    append_decision(document, entry)
 
 
 class NeuralEngine:
@@ -195,7 +258,8 @@ class NeuralEngine:
                     key = (name, self.model.identity, source_key, high[-1].end)
                     if key not in self.cache:
                         predicted = self.model.predict(high, asset)
-                        self.cache = {k: v for k, v in self.cache.items() if k[0] != name}
+                        for previous in [k for k in self.cache if k[0] == name]:
+                            del self.cache[previous]
                         self.cache[key] = predicted
                     signal = copy.deepcopy(self.cache[key])
                     if input_source is not None:
@@ -258,6 +322,37 @@ class NeuralEngine:
                 reasons.append(str(exc))
         raise DataError(reasons[0])
 
+    def _boundary_confirmation(self, record, market, now, grace_seconds):
+        """A plan confirmed on the 4H close may use the BUY it was confirming."""
+        try:
+            grace_ms = int(round(float(grace_seconds)*1000))
+        except (TypeError, ValueError):
+            return None
+        if grace_ms <= 0 or not isinstance(market, dict) or market.get("source") != "pine_smc":
+            return None
+        guide = market.get("guide") or {}
+        if guide.get("status") != "qualified" or guide.get("expires_ms", 0) <= now:
+            return None
+        boundary = (now//H4)*H4-1
+        plans = [p for p in market.get("suggestions", []) if isinstance(p, dict)]
+        if isinstance(market.get("suggestion"), dict):
+            plans.insert(0, market["suggestion"])
+        if not any(p.get("side") == "long" and p.get("source") == "pine_smc"
+                   and p.get("signal_kind") != "MOMENTUM"
+                   and p.get("signal_end") == boundary and p.get("expires_ms", 0) > now
+                   for p in plans):
+            return None
+        for signal in reversed(record.get("signal_history") or []):
+            if not isinstance(signal, dict) or signal.get("label") != "BUY":
+                continue
+            end = signal.get("signal_end")
+            if type(end) is not int or end != boundary-H4:
+                continue
+            valid_until = end+H4+1
+            if now <= valid_until+grace_ms:
+                return copy.deepcopy(signal), max(0, now-valid_until)
+        return None
+
     def evaluate(self, name, quote, high, low, now, errors=None, *, smc_market=None,
                  neural_reading=None, fx_quote=None):
         errors = dict(errors or {})
@@ -292,6 +387,9 @@ class NeuralEngine:
         row["neural"].update(reading)
         row["neural"]["signal"] = copy.deepcopy(signal)
         row["neural"]["error"] = problem
+        if signal is not None:
+            row["neural"]["conviction"] = _conviction(
+                signal, self.rules.nn_min_signal_margin, self.rules.nn_min_signal_probability)
         if reading.get("latest_4h_ms") is not None:
             row["latest_4h_ms"] = reading["latest_4h_ms"]
         exit_mode = getattr(self.rules, "paper_exit_mode", "stop_tp3_parente")
@@ -314,12 +412,18 @@ class NeuralEngine:
             if execution_quote is None:
                 row["quote"] = None
             record = document["assets"][name]
+            confirmation = {"source": "current"}
+
+            def finish(result=None):
+                if result is not None:
+                    record["last_result"] = result
+                _log_decision(document, record, name, execution_now, signal, confirmation, smc_market)
+
             try:
                 execution_fx = _account_fx(self.assets[name]["symbol"], fx_quote, execution_now)
             except DataError as exc:
                 errors["paper_fx"] = errors.get("paper_fx") or safe_error(exc)
-                record["last_result"] = "Waiting for a fresh USD conversion: " + errors["paper_fx"]
-                return
+                return finish("Waiting for a fresh USD conversion: " + errors["paper_fx"])
             for trade in record["trades"]:
                 if trade["status"] != "active":
                     continue
@@ -371,19 +475,18 @@ class NeuralEngine:
                        and signal.get("signal_end") == (execution_now//H4)*H4-1
                        and reading.get("expires_ms", 0) > execution_now)
             if not current:
-                record["last_result"] = problem or "Waiting for the latest completed Parente 4H signal"
-                return
+                return finish(problem or "Waiting for the latest completed Parente 4H signal")
             end = signal["signal_end"]
             if self._baseline_conflict(record.get("last_signal"), signal):
                 problem_text = "Rejected conflicting Parente signal for the same completed candle and input"
-                record["last_result"] = problem_text
                 row["neural"].update(signal=None, error=problem_text)
-                return
+                return finish(problem_text)
             record["model_id"] = signal["model_id"]
             record["last_signal_end"] = max(record["last_signal_end"], end)
             record["last_signal_interval_ms"] = H4
             record["last_signal"] = copy.deepcopy(signal)
             record["last_signal_observed_ms"] = execution_now
+            _remember_signal(record, signal)
             label = signal["label"]
             if label == "SELL":
                 actionable = [t for t in record["trades"] if t["status"] == "active"
@@ -395,30 +498,47 @@ class NeuralEngine:
                     for trade in actionable:
                         close_trade(document, trade, execution_quote["bid"], execution_now, "Parente SELL",
                                     exit_signal=signal, fx=execution_fx)
-                    record["last_result"] = "Exited on opposing Parente SELL"
-                else:
-                    record["last_result"] = "SELL: no eligible older paper entry or fresh executable quote"
-                return
+                    return finish("Exited on opposing Parente SELL")
+                return finish("SELL: no eligible older paper entry or fresh executable quote")
             if label != "BUY":
-                record["last_result"] = "Parente HOLD; waiting for SMC entry and Parente BUY confirmation"
-                return
+                grace = self._boundary_confirmation(
+                    record, smc_market, execution_now, self.rules.nn_boundary_grace_seconds)
+                if grace is None:
+                    return finish("Parente HOLD; waiting for SMC entry and Parente BUY confirmation")
+                confirmation_signal, age_ms = grace
+                confirmation.update(source="boundary_grace", label="BUY",
+                                    signal_end=confirmation_signal["signal_end"], age_ms=age_ms,
+                                    probabilities=copy.deepcopy(confirmation_signal.get("probabilities")))
+                row["neural"]["confirmation"] = copy.deepcopy(confirmation)
+                entry_signal = confirmation_signal
+                end = confirmation_signal["signal_end"]
+            else:
+                entry_signal = signal
+            entry_conviction = _conviction(
+                entry_signal, self.rules.nn_min_signal_margin, self.rules.nn_min_signal_probability)
+            if confirmation["source"] == "boundary_grace":
+                confirmation["conviction"] = entry_conviction
+                row["neural"]["confirmation"] = copy.deepcopy(confirmation)
+            if not entry_conviction["ok"]:
+                return finish(entry_conviction["reason"])
             if not execution_quote or execution_quote["asof_ms"] <= end:
-                record["last_result"] = "Waiting for a fresh executable quote after Parente confirmation"
-                return
+                return finish("Waiting for a fresh executable quote after Parente confirmation")
             if not valid_low or "stop_history" in errors:
-                record["last_result"] = "Waiting for completed stop/target-monitoring history"
-                return
+                return finish("Waiting for completed stop/target-monitoring history")
             if (execution_quote["ask"]/execution_quote["bid"]-1)*10000 > self.rules.max_spread_bps:
-                record["last_result"] = "Spread exceeds maximum"
-                return
+                return finish("Spread exceeds maximum")
             try:
                 plan = self._qualified_plan(smc_market, execution_quote, execution_now, self.rules.smc_min_exit_distance_pct, self.rules)
-                trade = open_combined_trade(document, name, signal, plan, execution_quote,
-                                            self.rules, execution_now, fx=execution_fx)
-                record["last_result"] = "SMC entry opened with Parente BUY confirmation"
+                trade = open_combined_trade(document, name, entry_signal, plan, execution_quote,
+                                            self.rules, execution_now, fx=execution_fx,
+                                            boundary_grace=(confirmation["source"] == "boundary_grace"))
                 row["neural"]["entry_plan"] = copy.deepcopy(trade["smc_entry_plan"])
+                text = "SMC entry opened with Parente BUY confirmation"
+                if confirmation["source"] == "boundary_grace":
+                    text += " (4H boundary grace)"
+                return finish(text)
             except (DataError, KeyError, TypeError) as exc:
-                record["last_result"] = str(exc)
+                return finish(str(exc))
 
         self.store.transaction(update)
         record = self.store.snapshot()["assets"][name]

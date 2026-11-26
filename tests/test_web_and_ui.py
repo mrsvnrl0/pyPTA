@@ -79,6 +79,14 @@ class WebAndUiTests(unittest.TestCase):
                 parsed = DashboardHTML(response.get_data(as_text=True))
                 self.assertFalse(parsed.errors, (route, parsed.errors))
 
+    def test_paper_page_shows_conviction_margin_and_blocking_gate(self):
+        response = self.client.get("/paper-trading")
+        self.assertEqual(response.status_code, 200)
+        parsed = DashboardHTML(response.get_data(as_text=True))
+        self.assertFalse(parsed.errors, parsed.errors)
+        self.assertIn("Lead 70.0 pts over the runner-up", parsed.text)
+        self.assertIn("Waiting for a fresh USD conversion", parsed.text)
+
     def test_add_manual_position_redirect_and_repeated_reload(self):
         self.assertEqual(self.client.get("/positions").status_code, 200)
         with self.client.session_transaction() as session:

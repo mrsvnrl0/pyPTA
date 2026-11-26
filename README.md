@@ -28,6 +28,8 @@ Perky SMC Ultimate V5 is ported from its MPL-2.0 published Pine source. The user
 
 An automatic trade requires a current qualified Perky SMC plan **and Parente BUY**. The plan supplies the entry bracket, stop and three Perky targets; the paper position uses TP3 as its full exit target while retaining TP1 and TP2 as intermediate levels. A recorded stop hit, target hit or later Parente SELL closes the position. Stops take priority when a completed candle touches both stop and target; there is no partial target exit. Paper allocation limits can be disabled without disabling SMC qualification or the recorded stop.
 
+An automatic entry also requires the Parente label to lead the runner-up class by the configured conviction margin (default 10 probability points; an optional minimum probability floor is available). A Perky plan confirmed exactly on a 4H boundary may use the expiring BUY for a configurable grace window (default 60 seconds) while the new 4H candle is HOLD. Every material change in the resulting decision is appended to the neural decision history with its signal candle, probabilities, confirmation source and outcome.
+
 Manual paper entries and recorded holdings retain their existing independent workflows, request identities and alert preferences. Guidance never closes an actual holding: its exit is recorded explicitly on Positions. Paper records expose the origin, costs, source pair, SMC levels and neural decision.
 
 See [Neural inputs and execution](docs/NEURAL_STRATEGY.md), [SMC price guide](docs/SMC_PRICE_GUIDE.md), [Perky Pine port](docs/perky_smc_port.md), [Deribit data, GEX and DVOL](docs/DERIBIT_DATA.md) and [SQLite persistence](docs/SQLITE_PERSISTENCE.md).

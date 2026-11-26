@@ -53,6 +53,9 @@
 {% if field.key == "smc_min_exit_distance_pct" %}<span class="muted">3 means 3%; 0 disables this filter. New Perky plans are filtered using TP3 as the final exit target. Reachability is assessed separately below; this distance filter does not move saved targets.</span>{% endif %}
 {% if field.key == "perky_cross_min_bars" %}<span class="muted">Default 20, matching the Pine source. Set 0 to label every crossover.</span>{% endif %}
 {% if field.key == "paper_exit_mode" %}<span class="muted">Controls which signals close an automatic paper trade. The CHoCH/BOS mode still honors the recorded stop and TP3. Parente-only leaves the trade open until a Parente SELL.</span>{% endif %}
+{% if field.key == "nn_min_signal_margin" %}<span class="muted">The selected Parente label must lead the runner-up class by this probability margin before an automatic entry. Default 0.10; set 0 to disable the gate.</span>{% endif %}
+{% if field.key == "nn_min_signal_probability" %}<span class="muted">Minimum probability for an automatic Parente BUY. The default 0 disables this floor; the margin gate still applies.</span>{% endif %}
+{% if field.key == "nn_boundary_grace_seconds" %}<span class="muted">A qualified SMC plan that closed exactly on a 4H boundary may pair with the expiring 4H BUY for this many seconds. The previous reading must still be a BUY and the new 4H bar must be HOLD. Set 0 to disable.</span>{% endif %}
 </label>{% endif %}{% endfor %}</div></details>{% endfor %}</section>
 <div class="settings-save-bar"><div class="form-actions"><button type="submit">Save settings</button><button type="reset" class="secondary">Discard unsaved edits</button><span id="unsaved-status" class="muted">No unsaved edits</span></div>
 <p id="settings-result" role="status" aria-live="polite"></p></div>

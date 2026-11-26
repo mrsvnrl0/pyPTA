@@ -165,6 +165,7 @@ document.querySelectorAll('.gex').forEach(panel => {
       data.zones.forEach(z => notes.push(z.label+' '+money(z.low)+'–'+money(z.high)+' · '+
         (z.relation === 'inside' ? 'price inside block' : distance(z.distance_percent)+' '+z.relation+' price')+' · '+
         (z.reference_only ? 'reference only; mitigated or retired' : z.confluence ? 'wall confluence' : ready ? 'no matching wall inside block' : 'confluence unavailable')+'.'));
+      notes.push('Shading shows the newest non-overlapping SMC order blocks per side; the strategy still evaluates every active block.');
     }
     if (ready && data.price !== null) {
       if (data.call_wall) notes.push(data.call_wall.strike > data.price ? (data.regime === 'positive' ? 'Call wall above price: potential ceiling in positive gamma.' : 'Call wall above price: context only; breakout amplification is possible.') : 'Call wall at/below price: no overhead ceiling.');

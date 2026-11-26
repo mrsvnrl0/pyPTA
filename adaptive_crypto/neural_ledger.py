@@ -29,7 +29,21 @@ def _account_fx(symbol, fx, now):
 
 def record(symbol):
     return {"symbol": symbol, "trades": [], "consumed": [], "last_signal_end": 0,
-            "last_result": None, "model_id": None}
+            "last_result": None, "model_id": None, "signal_history": [],
+            "last_decision": None}
+
+
+DECISION_LIMIT = 500
+
+
+def append_decision(document, entry, limit=DECISION_LIMIT):
+    """Keep a bounded, append-only audit trail of Parente decision outcomes."""
+    decisions = document.setdefault("decisions", [])
+    if not isinstance(decisions, list):
+        raise DataError("Neural decision history is malformed")
+    decisions.append(copy.deepcopy(entry))
+    if len(decisions) > limit:
+        del decisions[:len(decisions)-limit]
 
 
 def validate(document):
@@ -47,6 +61,9 @@ def validate(document):
         initial = finite(document["initial_equity"], "initial neural equity", 1e-15)
         if not isinstance(document["warnings"], list) or not isinstance(document["outbox"], list):
             raise DataError("Invalid neural state sections")
+        if "decisions" in document and (not isinstance(document["decisions"], list)
+                                        or any(not isinstance(entry, dict) for entry in document["decisions"])):
+            raise DataError("Invalid neural decision history")
         ids, requests, collateral, paid_fees, closed_pnl = set(), set(), 0., 0., 0.
         for name, row in document["assets"].items():
             if not isinstance(row["symbol"], str) or type(row["last_signal_end"]) is not int or row["last_signal_end"] < 0:
@@ -61,6 +78,13 @@ def validate(document):
             if (any(not isinstance(key, str) or not key for key in row["consumed"])
                     or len(set(row["consumed"])) != len(row["consumed"])):
                 raise DataError("Invalid consumed paper setup identities")
+            history = row.get("signal_history", [])
+            if not isinstance(history, list) or len(history) > 3 or any(
+                    not isinstance(item, dict) or item.get("label") not in {"BUY", "HOLD", "SELL"}
+                    or type(item.get("signal_end")) is not int for item in history):
+                raise DataError("Invalid neural signal history")
+            if row.get("last_decision") is not None and not isinstance(row.get("last_decision"), dict):
+                raise DataError("Invalid neural decision marker")
             # Mode changes never invalidate already-recorded positions. The
             # one-position restriction is an entry rule, not a ledger invariant.
             for t in row["trades"]:
@@ -266,7 +290,7 @@ def prepare_neural(source, assets, rules):
     backups = []
     if source is None:
         data = {"version": VERSION, "account_currency": ACCOUNT_CURRENCY, "cash": rules.paper_equity, "initial_equity": rules.paper_equity,
-                "realized_pnl": 0., "settings": asdict(rules), "warnings": [], "outbox": [],
+                "realized_pnl": 0., "settings": asdict(rules), "warnings": [], "outbox": [], "decisions": [],
                 "assets": {name: record(cfg["symbol"]) for name, cfg in assets.items()}}
     else:
         data = json.loads(source.decode("utf-8-sig"))
@@ -286,6 +310,8 @@ def prepare_neural(source, assets, rules):
                 data["assets"][name] = record(cfg["symbol"])
             data["assets"].setdefault(name, record(cfg["symbol"]))
         for name, row in data["assets"].items():
+            row.setdefault("signal_history", [])
+            row.setdefault("last_decision", None)
             if name not in assets and any(t["status"] == "active" for t in row["trades"]):
                 warning = f"{name} is disabled with an active neural trade; re-enable it to monitor exits."
                 if warning not in data["warnings"]:
@@ -294,6 +320,7 @@ def prepare_neural(source, assets, rules):
             if event["status"] == "running":
                 event.update(status="uncertain", error="Restart interrupted delivery")
     data["warnings"] = _dedupe_warnings(data["warnings"])
+    data.setdefault("decisions", [])
     validate(data)
     return data, backups
 
@@ -356,7 +383,7 @@ def _record_entry(document, name, metadata, identity, quote, rules, now, budget_
 
 
 
-def open_combined_trade(document, name, signal, plan, quote, rules, now, *, fx=None):
+def open_combined_trade(document, name, signal, plan, quote, rules, now, *, fx=None, boundary_grace=False):
     """Fund one qualified SMC setup, retaining its entry-time bracket forever."""
     row = document["assets"][name]
     plan_id = plan.get("id", plan.get("key"))
@@ -371,7 +398,9 @@ def open_combined_trade(document, name, signal, plan, quote, rules, now, *, fx=N
         raise DataError("SMC setup already traded or removed")
     if rules.nn_limitations and any(t["status"] == "active" for t in row["trades"]):
         raise DataError("Combined paper position already open")
-    if (signal.get("label") != "BUY" or signal.get("signal_end") != (now//H4)*H4-1
+    # Boundary grace keeps the expiring 4H BUY that the SMC plan was confirming.
+    expected_end = (now//H4)*H4-1 - (H4 if boundary_grace else 0)
+    if (signal.get("label") != "BUY" or signal.get("signal_end") != expected_end
             or plan.get("source") != "pine_smc" or plan.get("side") != "long"
             or type(plan.get("signal_end")) is not int or not 0 <= plan["signal_end"] < now
             or plan.get("expires_ms", 0) <= now or quote["asof_ms"] <= plan["signal_end"]):
@@ -434,7 +463,11 @@ def open_combined_trade(document, name, signal, plan, quote, rules, now, *, fx=N
             "Exit at the recorded SMC stop/target or a later Parente SELL. No exchange order.")
     event_id = identity+":buy"
     queue_event(document, event_id, "telegram", text, now, trade)
+    # A boundary-grace confirmation's own validity ended at the 4H close; the
+    # entry alert still needs a forward-looking delivery window.
     valid_until = min(signal["signal_end"]+H4+1, plan["expires_ms"])
+    if valid_until <= now:
+        valid_until = min(now+30000, plan["expires_ms"])
     event = next(e for e in document["outbox"] if e["id"] == event_id)
     event.update(alert_type="paper_entry", trade_id=identity, asset=name,
                  symbol=trade["symbol"], observed_ms=now, expires_ms=valid_until,

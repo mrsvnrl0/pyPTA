@@ -3,7 +3,8 @@ import json
 
 from .core import DataError
 
-LISTS = {"warnings": "warning", "outbox": "outbox", "positions": "position", "buy_watches": "buy_watch"}
+LISTS = {"warnings": "warning", "outbox": "outbox", "decisions": "decision",
+         "positions": "position", "buy_watches": "buy_watch"}
 ASSET_LISTS = {"trades": "trade", "consumed": "consumed"}
 
 

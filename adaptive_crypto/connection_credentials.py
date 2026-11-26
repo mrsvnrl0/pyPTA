@@ -4,20 +4,39 @@ from __future__ import annotations
 import copy
 import json
 import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import tempfile
 import threading
+from typing import Any
+from urllib.parse import urlsplit
 
 from .core import DataError
 from .deribit_settings import protect_credentials
 from .ai_prompts import DEFAULT_MARKET_PROMPT, effective_prompt, validate_prompt
 
-PROVIDERS = {"openai": "OpenAI", "gemini": "Google Gemini", "deepseek": "DeepSeek"}
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Static provider capabilities; endpoint policy is required, optional or none."""
+    label: str
+    web_search: bool
+    endpoint: str
+
+
+PROVIDER_SPECS = {
+    "openai": ProviderSpec("OpenAI", True, "optional"),
+    "gemini": ProviderSpec("Google Gemini", True, "none"),
+    "deepseek": ProviderSpec("DeepSeek", True, "none"),
+    "custom": ProviderSpec("Custom (OpenAI-compatible)", False, "required"),
+}
+PROVIDERS = {name: spec.label for name, spec in PROVIDER_SPECS.items()}
 DEFAULT_MODELS = {"deepseek": "deepseek-flash"}
 
 
-def secret(value, label, *, required=True):
+def secret(value: Any, label: str, *, required: bool = True) -> str:
     if not isinstance(value, str):
         raise DataError(f"Enter {label} as text.")
     value = value.strip()
@@ -26,18 +45,42 @@ def secret(value, label, *, required=True):
     return value
 
 
-def model_id(value, provider):
+def model_id(value: Any, provider: str) -> str:
     if not isinstance(value, str):
         raise DataError("Enter a model ID.")
     value = value.strip()
     if provider == "gemini":
         value = value.removeprefix("models/")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", value):
+    # Gateways such as haimaker name models vendor/name, so a slash is allowed.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,199}", value):
         raise DataError("Enter a valid text model ID from your provider account.")
     return value
 
 
-def validate_telegram(token, chat):
+def custom_endpoint_url(value: Any, *, required: bool = True) -> str:
+    """Base URL for OpenAI-compatible requests; blank keeps a saved endpoint."""
+    if not isinstance(value, str):
+        raise DataError("Enter the endpoint URL as text.")
+    value = value.strip().rstrip("/")
+    if not value:
+        if required:
+            raise DataError("Enter the OpenAI-compatible endpoint base URL.")
+        return ""
+    if len(value) > 2048 or any(ord(c) < 33 or ord(c) == 127 for c in value):
+        raise DataError("Enter a valid endpoint URL without spaces.")
+    parts = urlsplit(value)
+    host = parts.hostname
+    if not host or parts.username or parts.password or parts.fragment:
+        raise DataError("Enter a valid endpoint URL.")
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise DataError("The endpoint URL must start with https:// (or http:// for a local gateway).")
+    # Plain HTTP is acceptable only for loopback gateways; never for remote hosts.
+    if parts.scheme.lower() == "http" and not (host == "localhost" or host == "::1" or host.startswith("127.")):
+        raise DataError("Use https:// for remote endpoints; plain http:// is allowed only for a local gateway.")
+    return value
+
+
+def validate_telegram(token: Any, chat: Any) -> tuple[str, str]:
     token, chat = secret(token, "Telegram bot token"), secret(chat, "Telegram chat ID")
     if not re.fullmatch(r"[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?", token):
         raise DataError("Enter a valid Telegram bot token.")
@@ -46,29 +89,36 @@ def validate_telegram(token, chat):
     return token, chat
 
 
-def environment_ai(environ):
+def environment_ai(environ: Mapping[str, str]) -> dict[str, Any]:
     provider = (environ.get("AI_PROVIDER") or "openai").strip().lower()
     profiles = {}
-    for name, prefix in (("openai", "OPENAI"), ("gemini", "GEMINI"), ("deepseek", "DEEPSEEK")):
+    for name, prefix in (("openai", "OPENAI"), ("gemini", "GEMINI"), ("deepseek", "DEEPSEEK"),
+                         ("custom", "CUSTOM")):
         key = (environ.get(prefix+"_API_KEY") or "").strip()
         model = (environ.get(prefix+"_MODEL") or "").strip()
-        profiles[name] = {"api_key": key, "model": model or (DEFAULT_MODELS.get(name, "") if key else "")}
+        profile = {"api_key": key, "model": model or (DEFAULT_MODELS.get(name, "") if key else "")}
+        if name == "custom":
+            profile["base_url"] = (environ.get("CUSTOM_BASE_URL") or "").strip()
+        elif name == "openai" and environ.get("OPENAI_BASE_URL"):
+            profile["base_url"] = environ["OPENAI_BASE_URL"].strip()
+        profiles[name] = profile
     return {"enabled": True, "provider": provider, "profiles": profiles}
 
 
 class ConnectionCredentials:
-    def __init__(self, directory, *, environment=None, protector=None):
+    def __init__(self, directory: str | Path, *, environment: Mapping[str, str] | None = None,
+                 protector: Callable[..., bytes] | None = None) -> None:
         self.directory = Path(directory)
         self.environment = os.environ if environment is None else environment
         self.protector = protector or protect_credentials
         self.lock = threading.RLock()
 
-    def path(self, kind):
+    def path(self, kind: str) -> Path:
         if kind not in {"ai", "telegram"}:
             raise DataError("Unknown connection.")
         return self.directory/(kind+"-credentials.dat")
 
-    def _load(self, kind):
+    def _load(self, kind: str) -> tuple[dict[str, Any], str]:
         try:
             with self.path(kind).open("rb") as stream:
                 encrypted = stream.read(65537)
@@ -98,8 +148,14 @@ class ConnectionCredentials:
                 if not isinstance(doc["profiles"], dict) or set(doc["profiles"])-set(PROVIDERS):
                     raise ValueError()
                 for provider, profile in doc["profiles"].items():
-                    if not isinstance(profile, dict) or not {"api_key", "model"}.issubset(profile) or set(profile)-{"api_key", "model", "prompt"}:
+                    if not isinstance(profile, dict) or not {"api_key", "model"}.issubset(profile) or set(profile)-{"api_key", "model", "prompt", "base_url"}:
                         raise ValueError()
+                    endpoint_policy = PROVIDER_SPECS[provider].endpoint
+                    if endpoint_policy == "required":
+                        custom_endpoint_url(profile.get("base_url"))
+                    elif endpoint_policy == "optional" and profile.get("base_url"):
+                        # Optional Responses API gateway; blank keeps official OpenAI.
+                        custom_endpoint_url(profile["base_url"])
                     secret(profile["api_key"], "API key")
                     model_id(profile["model"], provider)
                     if "prompt" in profile:
@@ -114,7 +170,7 @@ class ConnectionCredentials:
         except Exception:
             raise DataError("Saved connection cannot be unlocked. Re-enter its complete credentials to replace it.") from None
 
-    def read(self, kind):
+    def read(self, kind: str) -> dict[str, Any] | None:
         with self.lock:
             doc, _ = self._load(kind)
             if not doc["enabled"]:
@@ -122,20 +178,28 @@ class ConnectionCredentials:
             if kind == "ai":
                 provider = doc["provider"]
                 if provider not in PROVIDERS:
-                    raise DataError("Choose OpenAI, Google Gemini or DeepSeek as the AI provider.")
+                    raise DataError("Choose OpenAI, Google Gemini, DeepSeek or Custom as the AI provider.")
                 profile = doc["profiles"].get(provider, {})
                 key, model = profile.get("api_key", ""), profile.get("model", "")
                 if not key and not model:
                     return None
-                return {"provider": provider, "api_key": secret(key, "AI API key"), "model": model_id(model, provider),
-                        "prompt": effective_prompt(profile.get("prompt"))}
+                if not key or not model:
+                    raise DataError("AI connection is incomplete. Save both the API key and model.")
+                config = {"provider": provider, "api_key": secret(key, "AI API key"), "model": model_id(model, provider),
+                          "prompt": effective_prompt(profile.get("prompt"))}
+                endpoint_policy = PROVIDER_SPECS[provider].endpoint
+                if endpoint_policy == "required":
+                    config["base_url"] = custom_endpoint_url(profile.get("base_url"))
+                elif endpoint_policy == "optional" and profile.get("base_url"):
+                    config["base_url"] = custom_endpoint_url(profile["base_url"])
+                return config
             token, chat = doc["bot_token"], doc["chat_id"]
             if not token and not chat:
                 return None
             token, chat = validate_telegram(token, chat)
             return {"bot_token": token, "chat_id": chat}
 
-    def status(self, kind):
+    def status(self, kind: str) -> dict[str, Any]:
         with self.lock:
             try:
                 doc, source = self._load(kind)
@@ -150,7 +214,8 @@ class ConnectionCredentials:
                                   default_prompt=DEFAULT_MARKET_PROMPT,
                                   profiles={p: {"has_key": bool(doc["profiles"].get(p, {}).get("api_key")),
                                                 "model": doc["profiles"].get(p, {}).get("model", ""),
-                                                "prompt": effective_prompt(doc["profiles"].get(p, {}).get("prompt"))}
+                                                "prompt": effective_prompt(doc["profiles"].get(p, {}).get("prompt")),
+                                                **({"base_url": doc["profiles"].get(p, {}).get("base_url", "")} if PROVIDER_SPECS[p].endpoint != "none" else {})}
                                             for p in PROVIDERS})
                 else:
                     result.update(has_token=bool(doc["bot_token"]), has_chat=bool(doc["chat_id"]))
@@ -159,7 +224,7 @@ class ConnectionCredentials:
                 return {"configured": False, "enabled": False, "source": "error", "error": str(exc),
                         **({"default_prompt": DEFAULT_MARKET_PROMPT} if kind == "ai" else {})}
 
-    def _write(self, kind, doc):
+    def _write(self, kind: str, doc: Mapping[str, Any]) -> None:
         temporary = None
         try:
             plaintext = json.dumps({"version": 1, **doc}, allow_nan=False, ensure_ascii=False).encode("utf-8")
@@ -184,9 +249,10 @@ class ConnectionCredentials:
                 except OSError:
                     pass
 
-    def save_ai(self, provider, model, api_key="", prompt=None):
+    def save_ai(self, provider: str, model: str, api_key: str = "", prompt: str | None = None,
+                base_url: str = "") -> None:
         if not isinstance(provider, str) or provider not in PROVIDERS:
-            raise DataError("Choose OpenAI, Google Gemini or DeepSeek as the AI provider.")
+            raise DataError("Choose OpenAI, Google Gemini, DeepSeek or Custom as the AI provider.")
         model, api_key = model_id(model, provider), secret(api_key, "AI API key", required=False)
         if prompt is not None:
             prompt = validate_prompt(prompt)
@@ -200,19 +266,43 @@ class ConnectionCredentials:
             profiles = copy.deepcopy(doc["profiles"])
             key = api_key or profiles.get(provider, {}).get("api_key", "")
             key = secret(key, "AI API key")
+            # A blank endpoint keeps the saved one where it is required; for an
+            # optional gateway a blank endpoint clears back to the official API.
+            endpoint = base_url.strip() if isinstance(base_url, str) else ""
+            policy = PROVIDER_SPECS[provider].endpoint
+            if policy == "required":
+                if not endpoint:
+                    endpoint = profiles.get(provider, {}).get("base_url", "")
+                endpoint = custom_endpoint_url(endpoint)
+            elif policy == "optional":
+                # Optional Responses API gateway; blank clears back to official.
+                endpoint = custom_endpoint_url(endpoint, required=False)
+            else:
+                endpoint = ""
             # Do not persist incomplete environment profiles for other providers.
-            profiles = {p: v for p, v in profiles.items() if p in PROVIDERS and v.get("api_key") and v.get("model")}
+            profiles = {p: v for p, v in profiles.items()
+                        if p in PROVIDERS and v.get("api_key") and v.get("model")
+                        and (PROVIDER_SPECS[p].endpoint != "required" or v.get("base_url"))}
             for p, profile in profiles.items():
                 profile["model"] = model_id(profile["model"], p)
                 profile["api_key"] = secret(profile["api_key"], "AI API key")
+                endpoint_policy = PROVIDER_SPECS[p].endpoint
+                if endpoint_policy == "required":
+                    profile["base_url"] = custom_endpoint_url(profile.get("base_url"))
+                elif endpoint_policy == "optional" and profile.get("base_url"):
+                    profile["base_url"] = custom_endpoint_url(profile["base_url"])
+                elif "base_url" in profile:
+                    del profile["base_url"]
             previous_prompt = profiles.get(provider, {}).get("prompt")
             profiles[provider] = {"api_key": key, "model": model}
+            if policy == "required" or (policy == "optional" and endpoint):
+                profiles[provider]["base_url"] = endpoint
             chosen_prompt = previous_prompt if prompt is None else prompt
             if chosen_prompt:
                 profiles[provider]["prompt"] = validate_prompt(chosen_prompt)
             self._write("ai", {"enabled": True, "provider": provider, "profiles": profiles})
 
-    def save_telegram(self, bot_token="", chat_id=""):
+    def save_telegram(self, bot_token: str = "", chat_id: str = "") -> None:
         token, chat = secret(bot_token, "bot token", required=False), secret(chat_id, "chat ID", required=False)
         with self.lock:
             if not token or not chat:
@@ -221,7 +311,7 @@ class ConnectionCredentials:
             token, chat = validate_telegram(token, chat)
             self._write("telegram", {"enabled": True, "bot_token": token, "chat_id": chat})
 
-    def disable(self, kind):
+    def disable(self, kind: str) -> None:
         with self.lock:
             # An explicit off marker also disables environment fallback after restart.
             empty = ({"enabled": False, "provider": "openai", "profiles": {}} if kind == "ai" else
@@ -233,9 +323,16 @@ class ConnectionCredentials:
                         doc["provider"] = "openai"
                     profiles = {}
                     for provider, profile in doc["profiles"].items():
-                        if profile.get("api_key") and profile.get("model"):
-                            profiles[provider] = {"api_key": secret(profile["api_key"], "API key"),
-                                                  "model": model_id(profile["model"], provider)}
+                        if profile.get("api_key") and profile.get("model") and (
+                                PROVIDER_SPECS[provider].endpoint != "required" or profile.get("base_url")):
+                            row = {"api_key": secret(profile["api_key"], "API key"),
+                                   "model": model_id(profile["model"], provider)}
+                            endpoint_policy = PROVIDER_SPECS[provider].endpoint
+                            if endpoint_policy == "required":
+                                row["base_url"] = custom_endpoint_url(profile["base_url"])
+                            elif endpoint_policy == "optional" and profile.get("base_url"):
+                                row["base_url"] = custom_endpoint_url(profile["base_url"])
+                            profiles[provider] = row
                             if profile.get("prompt"):
                                 profiles[provider]["prompt"] = validate_prompt(profile["prompt"])
                     doc["profiles"] = profiles
