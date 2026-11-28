@@ -6,9 +6,9 @@ import os
 import time
 import requests
 from contextlib import nullcontext
-from .core import safe_error
+from .core import safe_error, DataError
 from .position_options import alerts_enabled, paper_alert_allowed
-from .connection_credentials import environment_ai, PROVIDER_SPECS, validate_telegram
+from .connection_credentials import environment_ai, PROVIDER_SPECS, validate_telegram, webhook_url
 from .ai_providers import ai_request, ProviderError
 
 
@@ -36,6 +36,36 @@ def telegram_send(event, config=None):
             delay = 30
         return {"status": "queued", "retry_ms": int(time.time()*1000)+delay*1000, "error": "Telegram rate limit; scheduled retry"}
     return {"status": "failed", "error": "Telegram rejected the alert. Check the bot token, chat ID and delivery permissions."}
+
+
+def webhook_send(event, config=None):
+    """POST a compact event payload (text, asset, symbol) to a configured webhook URL.
+
+    An optional ``secret`` is sent as the ``X-Webhook-Secret`` header.
+    """
+    if config is None:
+        config = {"url": os.getenv("WEBHOOK_URL", ""), "secret": os.getenv("WEBHOOK_SECRET", "")}
+    url = config.get("url") if isinstance(config, dict) else None
+    secret_value = config.get("secret") if isinstance(config, dict) else None
+    try:
+        url = webhook_url(url)
+    except DataError:
+        return {"status": "failed", "error": "Webhook connection is incomplete. Save a valid URL."}
+    payload_doc = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    body = {"text": event.get("text", ""),
+            "asset": event.get("asset") or payload_doc.get("asset"),
+            "symbol": event.get("symbol") or payload_doc.get("symbol")}
+    headers = {"Content-Type": "application/json"}
+    if isinstance(secret_value, str) and secret_value:
+        headers["X-Webhook-Secret"] = secret_value
+    try:
+        response = requests.post(url, json=body, headers=headers, timeout=(4, 10), allow_redirects=False)
+    except Exception:
+        # A timeout may happen after delivery; never claim it was definitely lost.
+        return {"status": "uncertain", "error": "Webhook delivery could not be confirmed. Check the endpoint before sending again."}
+    if 200 <= response.status_code < 300:
+        return {"status": "sent", "error": None}
+    return {"status": "failed", "error": f"Webhook endpoint returned HTTP {response.status_code}. Check the URL and endpoint permissions."}
 
 
 def ai_configuration(environ=None):
@@ -153,7 +183,7 @@ def _dispatch_once(store, kind, sender, now=None):
     try:
         result = sender(event)
     except Exception as exc:
-        result = {"status": "uncertain" if kind == "telegram" else "failed", "error": safe_error(exc)}
+        result = {"status": "uncertain" if kind in ("telegram", "webhook") else "failed", "error": safe_error(exc)}
     def finish(document):
         current = next((e for e in document["outbox"] if e["id"] == event["id"]), None)
         if current is not None and current["status"] == "running":
@@ -172,10 +202,10 @@ def worker(store, kind, stop_event):
                 print(f"{kind} worker: delivery processing failed", flush=True)
             stop_event.wait(1)
             continue
-        configured = (os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID")) if kind == "telegram" else ai_configuration()["ready"]
+        configured = (os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID")) if kind == "telegram" else (os.getenv("WEBHOOK_URL") if kind == "webhook" else ai_configuration()["ready"])
         if configured:
             try:
-                dispatch_once(store, kind, telegram_send if kind == "telegram" else ai_comment)
+                dispatch_once(store, kind, telegram_send if kind == "telegram" else (webhook_send if kind == "webhook" else ai_comment))
             except Exception as exc:
                 print(f"{kind} worker: {safe_error(exc)}", flush=True)
         stop_event.wait(1)

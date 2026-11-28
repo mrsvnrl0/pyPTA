@@ -45,6 +45,9 @@ def secret(value: Any, label: str, *, required: bool = True) -> str:
     return value
 
 
+_secret_field = secret
+
+
 def model_id(value: Any, provider: str) -> str:
     if not isinstance(value, str):
         raise DataError("Enter a model ID.")
@@ -77,6 +80,28 @@ def custom_endpoint_url(value: Any, *, required: bool = True) -> str:
     # Plain HTTP is acceptable only for loopback gateways; never for remote hosts.
     if parts.scheme.lower() == "http" and not (host == "localhost" or host == "::1" or host.startswith("127.")):
         raise DataError("Use https:// for remote endpoints; plain http:// is allowed only for a local gateway.")
+    return value
+
+
+def webhook_url(value: Any, *, required: bool = True) -> str:
+    """Webhook endpoint URL; https required except for plain http:// loopback endpoints."""
+    if not isinstance(value, str):
+        raise DataError("Enter the webhook URL as text.")
+    value = value.strip()
+    if not value:
+        if required:
+            raise DataError("Enter the webhook URL.")
+        return ""
+    if len(value) > 2048 or any(ord(c) < 33 or ord(c) == 127 for c in value):
+        raise DataError("Enter a valid webhook URL without spaces.")
+    parts = urlsplit(value)
+    host = parts.hostname
+    if not host or parts.username or parts.password or parts.fragment:
+        raise DataError("Enter a valid webhook URL.")
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise DataError("The webhook URL must start with https:// (or http:// for a local endpoint).")
+    if parts.scheme.lower() == "http" and not (host == "localhost" or host == "::1" or host.startswith("127.")):
+        raise DataError("Use https:// for remote webhooks; plain http:// is allowed only for a local endpoint.")
     return value
 
 
@@ -114,7 +139,7 @@ class ConnectionCredentials:
         self.lock = threading.RLock()
 
     def path(self, kind: str) -> Path:
-        if kind not in {"ai", "telegram"}:
+        if kind not in {"ai", "telegram", "webhook"}:
             raise DataError("Unknown connection.")
         return self.directory/(kind+"-credentials.dat")
 
@@ -125,15 +150,19 @@ class ConnectionCredentials:
         except FileNotFoundError:
             if kind == "ai":
                 return environment_ai(self.environment), "environment"
-            token = (self.environment.get("TELEGRAM_BOT_TOKEN") or "").strip()
-            chat = (self.environment.get("TELEGRAM_CHAT_ID") or "").strip()
-            source = "environment"
-            if not token and not chat:
-                from .project_keys import read_project_key
-                token = read_project_key(self.directory, "TELEGRAM_BOT_TOKEN.md")
-                chat = read_project_key(self.directory, "TELEGRAM_CHAT_ID.md")
-                source = "project keys" if token or chat else "environment"
-            return {"enabled": True, "bot_token": token, "chat_id": chat}, source
+            if kind == "telegram":
+                token = (self.environment.get("TELEGRAM_BOT_TOKEN") or "").strip()
+                chat = (self.environment.get("TELEGRAM_CHAT_ID") or "").strip()
+                source = "environment"
+                if not token and not chat:
+                    from .project_keys import read_project_key
+                    token = read_project_key(self.directory, "TELEGRAM_BOT_TOKEN.md")
+                    chat = read_project_key(self.directory, "TELEGRAM_CHAT_ID.md")
+                    source = "project keys" if token or chat else "environment"
+                return {"enabled": True, "bot_token": token, "chat_id": chat}, source
+            url = (self.environment.get("WEBHOOK_URL") or "").strip()
+            webhook_secret = (self.environment.get("WEBHOOK_SECRET") or "").strip()
+            return {"enabled": True, "url": url, "secret": webhook_secret}, "environment"
         except OSError:
             raise DataError("Saved connection cannot be read. Check access to the settings folder.") from None
         try:
@@ -160,6 +189,16 @@ class ConnectionCredentials:
                     model_id(profile["model"], provider)
                     if "prompt" in profile:
                         validate_prompt(profile["prompt"])
+            elif kind == "webhook":
+                if set(doc) - {"version", "enabled", "url", "secret"} or "url" not in doc or not isinstance(doc["url"], str):
+                    raise ValueError()
+                webhook_secret = doc.get("secret", "")
+                if not isinstance(webhook_secret, str):
+                    raise ValueError()
+                if doc["enabled"] or doc["url"] or webhook_secret:
+                    webhook_url(doc["url"])
+                    _secret_field(webhook_secret, "webhook secret", required=False)
+                doc["secret"] = webhook_secret
             else:
                 if set(doc) != {"version", "enabled", "bot_token", "chat_id"}:
                     raise ValueError()
@@ -193,6 +232,14 @@ class ConnectionCredentials:
                 elif endpoint_policy == "optional" and profile.get("base_url"):
                     config["base_url"] = custom_endpoint_url(profile["base_url"])
                 return config
+            if kind == "webhook":
+                url = doc["url"]
+                if not url:
+                    return None
+                url = webhook_url(url)
+                webhook_secret = doc.get("secret", "")
+                webhook_secret = _secret_field(webhook_secret, "webhook secret", required=False) if webhook_secret else ""
+                return {"url": url, "secret": webhook_secret}
             token, chat = doc["bot_token"], doc["chat_id"]
             if not token and not chat:
                 return None
@@ -217,6 +264,8 @@ class ConnectionCredentials:
                                                 "prompt": effective_prompt(doc["profiles"].get(p, {}).get("prompt")),
                                                 **({"base_url": doc["profiles"].get(p, {}).get("base_url", "")} if PROVIDER_SPECS[p].endpoint != "none" else {})}
                                             for p in PROVIDERS})
+                elif kind == "webhook":
+                    result.update(has_url=bool(doc["url"]), has_secret=bool(doc.get("secret")))
                 else:
                     result.update(has_token=bool(doc["bot_token"]), has_chat=bool(doc["chat_id"]))
                 return result
@@ -311,10 +360,18 @@ class ConnectionCredentials:
             token, chat = validate_telegram(token, chat)
             self._write("telegram", {"enabled": True, "bot_token": token, "chat_id": chat})
 
+    def save_webhook(self, url: str = "", secret: str = "") -> None:
+        url = webhook_url(url)
+        raw_secret = "" if secret is None else secret
+        raw_secret = _secret_field(raw_secret, "webhook secret", required=False)
+        with self.lock:
+            self._write("webhook", {"enabled": True, "url": url, "secret": raw_secret})
+
     def disable(self, kind: str) -> None:
         with self.lock:
             # An explicit off marker also disables environment fallback after restart.
             empty = ({"enabled": False, "provider": "openai", "profiles": {}} if kind == "ai" else
+                     {"enabled": False, "url": "", "secret": ""} if kind == "webhook" else
                      {"enabled": False, "bot_token": "", "chat_id": ""})
             try:
                 doc, _ = self._load(kind)
@@ -336,8 +393,11 @@ class ConnectionCredentials:
                             if profile.get("prompt"):
                                 profiles[provider]["prompt"] = validate_prompt(profile["prompt"])
                     doc["profiles"] = profiles
-                elif doc["bot_token"] or doc["chat_id"]:
+                elif kind == "telegram" and (doc["bot_token"] or doc["chat_id"]):
                     validate_telegram(doc["bot_token"], doc["chat_id"])
+                elif kind == "webhook" and (doc["url"] or doc.get("secret")):
+                    webhook_url(doc["url"])
+                    _secret_field(doc.get("secret", ""), "webhook secret", required=False)
             except DataError:
                 doc = empty
             self._write(kind, {**doc, "enabled": False})

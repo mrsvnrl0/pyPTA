@@ -177,3 +177,20 @@ def check_telegram(config: Mapping[str, Any]) -> str:
     if result.get("ok") is not True or not isinstance(result.get("result"), dict) or "id" not in result["result"]:
         raise ProviderError("Telegram could not verify the destination chat.")
     return "Bot and chat verified. No message was sent; delivery permissions are checked when an alert is sent."
+
+
+def check_webhook(config: Mapping[str, Any]) -> str:
+    from .connection_credentials import webhook_url
+    url = webhook_url(config.get("url"))
+    secret_value = config.get("secret")
+    headers = {"Content-Type": "application/json"}
+    if isinstance(secret_value, str) and secret_value:
+        headers["X-Webhook-Secret"] = secret_value
+    try:
+        response = _client().post(url, json={"text": "Webhook check", "asset": "CHECK", "symbol": "CHECK"},
+                                  headers=headers, timeout=(4, 10), allow_redirects=False)
+    except Exception:
+        raise ProviderError("Webhook endpoint could not be reached. Check the URL.") from None
+    if 200 <= response.status_code < 300:
+        return f"Webhook reachable (HTTP {response.status_code})."
+    raise ProviderError(f"Webhook endpoint returned HTTP {response.status_code}. Check the URL and permissions.")

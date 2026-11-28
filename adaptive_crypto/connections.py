@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
-from .ai_providers import ProviderError, ai_request, check_telegram
+from .ai_providers import ProviderError, ai_request, check_telegram, check_webhook
 from .connection_credentials import PROVIDER_SPECS, ConnectionCredentials
 from .core import DataError
 
@@ -15,7 +15,7 @@ from .core import DataError
 class Connections:
     def __init__(self, directory: str | Path, *, credentials: ConnectionCredentials | None = None) -> None:
         self.credentials = credentials or ConnectionCredentials(directory)
-        self.locks = {kind: threading.RLock() for kind in ("ai", "telegram")}
+        self.locks = {kind: threading.RLock() for kind in ("ai", "telegram", "webhook")}
         self.state_lock = threading.Lock()
         self.observations = {kind: {} for kind in self.locks}
 
@@ -49,9 +49,11 @@ class Connections:
             if disable:
                 self.credentials.disable(kind)
             elif kind == "ai":
-                self.credentials.save_ai(**values)
+                self.credentials.save_ai(**dict(values or {}))
+            elif kind == "webhook":
+                self.credentials.save_webhook(**dict(values or {}))
             else:
-                self.credentials.save_telegram(**values)
+                self.credentials.save_telegram(**dict(values or {}))
             with self.state_lock:
                 self.observations[kind] = {}
 
@@ -61,7 +63,12 @@ class Connections:
                 config = self.credentials.read(kind)
                 if config is None:
                     raise DataError("Save an enabled connection before checking it.")
-                detail = ai_request(config, check=True) if kind == "ai" else check_telegram(config)
+                if kind == "ai":
+                    detail = ai_request(config, check=True)
+                elif kind == "webhook":
+                    detail = check_webhook(config)
+                else:
+                    detail = check_telegram(config)
                 result = {"state": "verified", "detail": detail, "error": None}
             except (DataError, ProviderError) as exc:
                 result = {"state": "error", "error": str(exc), "detail": None}
@@ -72,7 +79,7 @@ class Connections:
         return self.status(kind)
 
     def dispatch(self, store: Any, kind: str, now: int | None = None) -> bool:
-        from .notifications import _dispatch_once, telegram_send, ai_comment
+        from .notifications import _dispatch_once, telegram_send, ai_comment, webhook_send
         gate = getattr(store, "activity_gate", None)
         # Activity admission precedes the connection lock, matching route order.
         with gate.activity() if gate else nullcontext():
@@ -84,7 +91,12 @@ class Connections:
                 if config is None:
                     return False
                 def send(event):
-                    result = (ai_comment if kind == "ai" else telegram_send)(event, config=config)
+                    if kind == "ai":
+                        result = ai_comment(event, config=config)
+                    elif kind == "webhook":
+                        result = webhook_send(event, config=config)
+                    else:
+                        result = telegram_send(event, config=config)
                     with self.state_lock:
                         if result["status"] in {"sent", "done"}:
                             self.observations[kind].update(state="working", error=None, detail="Latest delivery completed.",

@@ -66,7 +66,7 @@ def _run(args, assets, rules, refresh, store, holdings):
             threads.append(thread)
         start(runtime.run, "market-scan")
         start(runtime.market_brief.run, "market-brief")
-        for kind in ("telegram", "ai"):
+        for kind in ("telegram", "ai", "webhook"):
             start(worker, kind, store, kind, runtime.stop)
         start(worker, "holding-alerts", runtime.positions, "telegram", runtime.stop)
         def request_restart():

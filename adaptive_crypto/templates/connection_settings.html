@@ -35,3 +35,17 @@
 <p class="muted">Checking verifies the bot and destination chat without sending a message.</p>
 <p data-connection-result role="status" aria-live="polite"></p>
 </form></section>
+<section class="settings-card" id="webhook-connection" aria-labelledby="webhook-connection-title">
+<h2 id="webhook-connection-title">Webhook alerts</h2>
+<p class="muted">Send JSON payloads to a custom HTTP endpoint for external integration (e.g. WhatsApp bridges).</p>
+<p data-connection-status="webhook" role="status" aria-live="polite">Loading Webhook connection…</p>
+<form data-connection="webhook" action="/api/settings/connections/webhook" autocomplete="off">
+<div class="settings-grid">
+<label>Webhook URL<input name="url" type="text" inputmode="url" autocomplete="off" spellcheck="false" maxlength="2048" placeholder="https://example.com/webhook" aria-describedby="webhook-key-help" disabled></label>
+<label>Secret (Optional)<input name="secret" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096" aria-describedby="webhook-key-help" disabled></label>
+</div>
+<p id="webhook-key-help" class="muted">Endpoint must be https:// (or http:// for localhost). The secret is sent via the X-Webhook-Secret header.</p>
+<div class="form-actions"><button type="submit" disabled>Save Webhook connection</button><button type="button" class="secondary" data-connection-action="check" disabled>Check endpoint</button><button type="button" class="secondary" data-connection-action="disable" disabled>Disable Webhook</button><button type="button" class="secondary" data-connection-action="discard" disabled>Discard Webhook edits</button></div>
+<p class="muted">Checking posts a test ping to the endpoint.</p>
+<p data-connection-result role="status" aria-live="polite"></p>
+</form></section>
